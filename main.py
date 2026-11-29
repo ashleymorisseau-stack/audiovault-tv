@@ -1675,15 +1675,14 @@ class PlayerFrame(wx.Frame):
                         # channel and once for the file.
                         channel_name = self.channels.current_channel or ""
                         now_file = self.playlist.get_current_file_name()
-                        # Ashley, 2026-11-27, smoother TV guide:
-                        # one flowing announcement, not three
-                        # separate bits with gaps between them —
-                        # what is playing, the marathon, then
-                        # what comes up next, all in one breath.
+                        # Ashley, 2026-11-29: Samantha stays quiet
+                        # while the show is playing — she only
+                        # speaks when Ashley asks for it (channel
+                        # names, list, guide). The text still goes
+                        # to the status bar, but nothing is said.
                         msg = self._smooth_advance_text(
                             now_file, channel_name)
                         self.status_label.SetLabel(msg)
-                        speak(msg)
                         self._save_current_channel_state()
                     else:
                         # No more files in current channel
@@ -1707,7 +1706,8 @@ class PlayerFrame(wx.Frame):
                         next_name = channel_list[next_idx]
                         msg = f"Channel finished. Coming up next: {next_name}"
                         self.status_label.SetLabel(msg)
-                        speak(msg)
+                        # 2026-11-29: quiet while playback continues
+                        # (see _smooth_advance_text above).
                         
                         # Save current channel state, then switch
                         self._save_current_channel_state()
@@ -3840,7 +3840,8 @@ class PlayerFrame(wx.Frame):
             self._play_sound_effect("remote.mp3")
             msg = f"Switching to: {next_ch}"
             self.status_label.SetLabel(msg)
-            speak(msg)
+            # 2026-11-29: no spoken announcement while the show
+            # keeps playing — she speaks only when asked.
             
             # Load the new channel
             self.player.stop()
@@ -3873,7 +3874,7 @@ class PlayerFrame(wx.Frame):
             self._advance_attempts += 1
             msg = f"Channel {self.channels.current_channel} is empty, trying next..."
             self.status_label.SetLabel(msg)
-            speak(msg)
+            # 2026-11-29: quiet — playback is still going.
             self.is_switching_channels = False
             # Try next channel
             wx.CallLater(500, self._auto_advance_to_next_channel)
@@ -9010,8 +9011,42 @@ class PlayerFrame(wx.Frame):
             # Outro finished, close now
             self.Destroy()
 
+_single_instance_mutex = None
+
+
+def _already_running():
+    """True when another copy of AudioVault TV is already open.
+
+    Ashley, 2026-11-29: "make it so it does not reopen the
+    program twice." A Windows named mutex exists for as long as
+    one copy is running, so a second start sees it and exits
+    instead of opening a second window. The mutex goes away by
+    itself when the app closes (or the PC crashes), so the next
+    start always works again.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        mutex = kernel32.CreateMutexW(None, False,
+                                      "AudioVaultTV-SingleInstance")
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(mutex)
+            return True
+        # Keep the handle alive for the whole process lifetime.
+        global _single_instance_mutex
+        _single_instance_mutex = mutex
+        return False
+    except Exception:
+        return False
+
+
 def main():
     app = wx.App()
+    if _already_running():
+        speak("Audio Vault TV is already open. Use the window that is already open.")
+        return
     frame = PlayerFrame()
     frame.Show()
 
