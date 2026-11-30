@@ -8889,13 +8889,13 @@ class PlayerFrame(wx.Frame):
         if self.livetv_process:
             livetv.stop_stream(self.livetv_process)
             self.livetv_process = None
-            # Fold the ffplay diagnostics into the main debug log so buffering
+            # Fold the stream diagnostics into the main debug log so buffering
             # info rides along with the normal "Upload Log" action.
             self._livetv_capture_stream_diagnostics()
 
     def _livetv_capture_stream_diagnostics(self):
-        """Read the ffplay stream log and summarize buffering-relevant lines
-        into the main logger."""
+        """Read the stream log and summarize buffering-relevant lines
+        into the main logger (buffer drains, restarts, errors)."""
         try:
             path = getattr(livetv, "LIVETV_STREAM_LOG", None)
             if not path or not os.path.exists(path):
@@ -8910,11 +8910,11 @@ class PlayerFrame(wx.Frame):
             if interesting:
                 sample = interesting[-40:]  # cap to avoid flooding the log
                 self.logger.log_playback("LIVETV-DIAG",
-                                         f"ffplay diagnostics ({len(interesting)} notable lines):")
+                                         f"stream diagnostics ({len(interesting)} notable lines):")
                 for ln in sample:
                     self.logger.log_playback("LIVETV-DIAG", ln)
             else:
-                self.logger.log_playback("LIVETV-DIAG", "ffplay reported no buffering/error lines")
+                self.logger.log_playback("LIVETV-DIAG", "stream reported no buffering/error lines")
         except Exception as e:
             self.logger.log_error(f"LIVETV-DIAG capture failed: {e}")
 

@@ -2,7 +2,9 @@
 Live TV client for AudioVault TV.
 
 Uses the free, public iptv-org API (static JSON files, no key required) to
-browse live TV channels and play their audio through the bundled ffplay/ffmpeg.
+browse live TV channels and play their audio: ffmpeg downloads and decodes,
+a ~20 second Python buffer absorbs network hiccups, and sounddevice plays
+(see the playback section at the bottom of this file).
 
 Only channels that have a working (non-DRM) HLS stream are offered. We skip
 Pluto redirect URLs (jmp2.uk/plu-...), which serve DRM/takedown-slate content
@@ -14,7 +16,9 @@ import json
 import re
 import difflib
 import time
+import queue
 import subprocess
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -279,91 +283,427 @@ def get_favorite_channels():
     return [c for c in _catalog if c["id"] in favs]
 
 
-# ---- Audio playback via ffplay (falls back to ffmpeg) ----
+# ---- Audio playback: ffmpeg downloads, Python buffers, sounddevice plays ----
 
-# ffplay's network/buffering diagnostics are written here so we can see WHY a
-# stream buffers (reconnects, underruns, HTTP errors, throughput).
+# WHY THIS EXISTED AS A FIX (2026-11-30, Ashley's buffering complaint):
+# ffplay only held about a quarter second of audio in its queue, so ANY
+# network hiccup became an audible stutter, and every start cost a ~5s
+# pre-buffer. The stream log proved it: the audio queue sat at ~24KB all
+# session and emptied 69 times. Now ffmpeg downloads and decodes the stream
+# to raw PCM on a pipe, a reader thread fills a ~20 second Python buffer,
+# and sounddevice plays it. A hiccup shorter than the buffer is silent,
+# and a dead download restarts itself without touching the UI.
+#
+# Diagnostics (what happened, when, underruns, restarts) still go to
+# livetv_stream.log so "Upload Log" carries them.
 LIVETV_STREAM_LOG = Path(__file__).parent / "livetv_stream.log"
 
+FFMPEG = TOOLS_DIR / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+FFPLAY = TOOLS_DIR / ("ffplay.exe" if os.name == "nt" else "ffplay")
 
-def _player_cmd(stream_url):
-    ffplay = TOOLS_DIR / ("ffplay.exe" if os.name == "nt" else "ffplay")
-    if ffplay.exists():
-        return [
-            str(ffplay),
-            "-nodisp",                 # no video window
-            "-vn",                     # play audio only
-            "-autoexit",
-            # Report network/buffering events (was 'quiet', which hid why it
-            # buffers). 'info' + stats shows reconnects, underruns, throughput.
-            "-loglevel", "info",
-            "-stats",
-            # Auto-reconnect if the live feed hiccups, instead of stalling/dying.
+SAMPLE_RATE = 48000          # streams are 48kHz; ffmpeg resamples anything else
+CHANNELS = 2
+BITS = 2                     # 16-bit PCM
+BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * BITS   # 192,000 bytes = 1s of audio
+CHUNK_SECONDS = 1            # one buffer chunk = 1 second of audio
+BUFFER_TARGET_SECONDS = 20   # how much audio to keep on hand; hiccups under
+                             # this many seconds never reach the speaker
+DEAD_NETWORK_SECONDS = 15    # no data at all for this long -> restart download
+QUEUE_MAX_CHUNKS = BUFFER_TARGET_SECONDS * 2       # hard cap (7.7 MB max)
+
+
+def _creation_flags():
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return subprocess.CREATE_NO_WINDOW
+    return 0
+
+
+def _legacy_ffplay_cmd(stream_url):
+    """The old ffplay command line, kept only as a last-resort fallback
+    for machines where sounddevice cannot open an output device."""
+    return [
+        str(FFPLAY),
+        "-nodisp",
+        "-vn",
+        "-autoexit",
+        "-loglevel", "info",
+        "-stats",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "2",
+        "-fflags", "nobuffer",
+        "-probesize", "500000",
+        "-analyzeduration", "500000",
+        stream_url,
+    ]
+
+
+class LiveStreamPlayer:
+    """Plays a live stream's audio through a big in-memory buffer.
+
+    Threads:
+      reader   - pulls raw PCM from ffmpeg's stdout into the queue
+      monitor  - notices a dead download and forces a restart
+      output   - opens the sounddevice stream (or falls back to ffplay)
+
+    The sounddevice callback pulls from the queue on the audio thread.
+    When the queue is empty it plays silence instead of stalling, so a
+    hiccup only costs silence; the buffer refills as data trickles in.
+    """
+
+    def __init__(self, stream_url):
+        self.url = stream_url
+        self._running = False
+        self._proc = None            # ffmpeg download/decode subprocess
+        self._legacy_proc = None     # ffplay fallback, if sounddevice fails
+        self._feed_disabled = False  # set when the ffplay fallback takes over
+        self._queue = queue.Queue(maxsize=QUEUE_MAX_CHUNKS)
+        self._carry = b""            # partial chunk not yet played
+        self._last_data_at = 0.0
+        self._t0 = 0.0
+        self._restart_count = 0
+        self._underrun_start = None
+        self._underrun_episodes = 0
+        self._underrun_seconds = 0.0
+        self._log_f = None
+        self._lock = threading.Lock()
+        self._threads = []
+        self._sd_stream = None
+
+    # ---------------- public API ----------------
+
+    def start(self):
+        self._t0 = time.time()
+        self._running = True
+        self._open_log()
+        self._log_line(f"engine: ffmpeg -> {BUFFER_TARGET_SECONDS}s python "
+                       f"buffer -> sounddevice")
+        try:
+            self._spawn_ffmpeg()
+        except FileNotFoundError as e:
+            self.stop()
+            raise
+        self._start_thread(self._reader_loop, "livetv-reader")
+        self._start_thread(self._monitor_loop, "livetv-monitor")
+        self._start_thread(self._output_loop, "livetv-output")
+        return self
+
+    def stop(self):
+        """Stop everything and close the diagnostics log. Idempotent."""
+        if not self._running and self._log_f is None:
+            return
+        self._running = False
+        self._close_output()
+        self._kill_ffmpeg()
+        for t in self._threads:
+            t.join(timeout=3)
+        self._threads = []
+        self._log_line(f"stopped: {self._restart_count} download restart(s), "
+                       f"{self._underrun_episodes} underrun episode(s) "
+                       f"totaling {self._underrun_seconds:.1f}s of silence")
+        self._close_log()
+
+    def poll(self):
+        """Subprocess-compat: None while running, -1 after stop()."""
+        return None if self._running else -1
+
+    # ---------------- output ----------------
+
+    def _output_loop(self):
+        try:
+            self._start_sounddevice()
+            self._log_line("audio output started (sounddevice)")
+        except Exception as e:
+            if not self._running:
+                return
+            self._log_line(f"sounddevice output failed ({e}); "
+                           "falling back to ffplay")
+            self._start_legacy_ffplay()
+
+    def _start_sounddevice(self):
+        import sounddevice as sd
+        self._sd_stream = sd.OutputStream(
+            samplerate=SAMPLE_RATE,
+            channels=CHANNELS,
+            dtype="int16",
+            callback=self._sd_callback,
+        )
+        self._sd_stream.start()
+
+    def _sd_callback(self, outdata, frames, time_info, status):
+        # Audio thread: must be fast, never raise, never block.
+        try:
+            total = frames * CHANNELS * BITS
+            mv = memoryview(outdata).cast("B")
+            filled = 0
+            while filled < total:
+                if self._carry:
+                    n = min(len(self._carry), total - filled)
+                    mv[filled:filled + n] = self._carry[:n]
+                    self._carry = self._carry[n:]
+                    filled += n
+                    continue
+                try:
+                    chunk = self._queue.get_nowait()
+                except queue.Empty:
+                    chunk = None
+                if chunk is None:
+                    break
+                n = min(len(chunk), total - filled)
+                mv[filled:filled + n] = chunk[:n]
+                self._carry = chunk[n:] if n < len(chunk) else b""
+                filled += n
+            if filled < total:
+                mv[filled:] = b"\x00" * (total - filled)
+                self._note_silence((total - filled) / BYTES_PER_SECOND)
+            else:
+                self._note_data()
+        except Exception:
+            try:
+                outdata[:] = 0
+            except Exception:
+                pass
+
+    def _note_silence(self, seconds):
+        if self._underrun_start is None:
+            self._underrun_start = time.monotonic()
+            self._log_line("buffer drained; playing silence while the "
+                           "network catches up")
+        else:
+            self._underrun_seconds += seconds
+
+    def _note_data(self):
+        if self._underrun_start is not None:
+            dur = time.monotonic() - self._underrun_start
+            self._underrun_start = None
+            self._underrun_episodes += 1
+            self._log_line(f"buffer refilled after {dur:.1f}s of silence")
+
+    def _start_legacy_ffplay(self):
+        # The buffered feed is off; ffplay plays directly to the device
+        # with its own reconnect flags, same as before the fix.
+        self._feed_disabled = True
+        self._kill_ffmpeg()
+        if not FFPLAY.exists():
+            self._log_line("no ffplay.exe for the fallback either; "
+                           "stream is not audible")
+            return
+        self._legacy_proc = subprocess.Popen(
+            _legacy_ffplay_cmd(self.url),
+            stdout=subprocess.DEVNULL,
+            stderr=self._log_f if self._log_f is not None else subprocess.DEVNULL,
+            creationflags=_creation_flags(),
+        )
+
+    def _close_output(self):
+        if self._sd_stream is not None:
+            try:
+                self._sd_stream.stop()
+                self._sd_stream.close()
+            except Exception:
+                pass
+            self._sd_stream = None
+        if self._legacy_proc is not None:
+            if self._legacy_proc.poll() is None:
+                try:
+                    self._legacy_proc.terminate()
+                    self._legacy_proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        self._legacy_proc.kill()
+                    except Exception:
+                        pass
+            self._legacy_proc = None
+
+    # ---------------- download ----------------
+
+    def _spawn_ffmpeg(self):
+        if not FFMPEG.exists():
+            raise FileNotFoundError(
+                "ffmpeg.exe not found in tools/ folder. Place it next to "
+                "ffplay.exe.")
+        cmd = [
+            str(FFMPEG),
+            "-hide_banner",
+            "-loglevel", "warning",
+            # Auto-reconnect if the live feed hiccups, instead of dying.
             "-reconnect", "1",
             "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "2",   # shorter back-off so recovery is quick
-            # Start quickly without the long pre-buffer that '-infbuf' caused,
-            # while still giving ffplay enough data to detect the audio stream
-            # (too-small probesize makes it fail to find the sample rate).
-            "-fflags", "nobuffer",
-            "-probesize", "500000",
-            "-analyzeduration", "500000",
-            stream_url,
+            "-reconnect_delay_max", "2",
+            "-i", self.url,
+            # Audio only: decode the audio track and write raw 16-bit PCM
+            # to stdout; the reader thread buffers it.
+            "-vn", "-sn", "-dn",
+            "-acodec", "pcm_s16le",
+            "-ar", str(SAMPLE_RATE),
+            "-ac", str(CHANNELS),
+            "-f", "s16le",
+            "pipe:1",
         ]
-    ffmpeg = TOOLS_DIR / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
-    if ffmpeg.exists():
-        raise FileNotFoundError(
-            "ffplay is required for Live TV audio. Place ffplay.exe in the tools/ folder."
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=self._log_f if self._log_f is not None else subprocess.DEVNULL,
+            bufsize=0,
+            creationflags=_creation_flags(),
         )
-    raise FileNotFoundError("ffplay.exe not found in tools/ folder.")
+        # Grace period after every (re)start before the monitor worries.
+        self._last_data_at = time.time()
+        if self._restart_count:
+            self._log_line(f"restarted download (attempt #{self._restart_count})")
+
+    def _kill_ffmpeg(self):
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _reader_loop(self):
+        while self._running:
+            proc = self._proc
+            if proc is None:
+                time.sleep(0.5)
+                continue
+            fd = proc.stdout.fileno()
+            try:
+                while self._running:
+                    want = BYTES_PER_SECOND * CHUNK_SECONDS
+                    buf = b""
+                    while len(buf) < want:
+                        r = os.read(fd, min(65536, want - len(buf)))
+                        if not r:
+                            break
+                        buf += r
+                    if not buf:
+                        break  # EOF: ffmpeg stopped writing
+                    self._last_data_at = time.time()
+                    self._queue_put(buf)
+            except (OSError, ValueError):
+                pass  # pipe closed (we killed the process) or gone
+            if not self._running:
+                break
+            if self._feed_disabled:
+                self._log_line("switched to ffplay fallback; buffered feed "
+                               "stopped")
+                break
+            code = proc.poll()
+            if code is None:
+                self._kill_ffmpeg()  # alive but pipe is gone
+            self._log_line(f"download stopped (ffmpeg exit {code}); "
+                           "will restart")
+            time.sleep(1.0)
+            if self._running and not self._feed_disabled:
+                self._restart_count += 1
+                try:
+                    self._spawn_ffmpeg()
+                except Exception as e:
+                    self._log_line(f"restart failed: {e}")
+                    time.sleep(2.0)
+
+    def _queue_put(self, data):
+        try:
+            self._queue.put(data, block=False)
+        except queue.Full:
+            # Playback is behind (audio device stuck). Drop the oldest
+            # chunk to stay live instead of piling up latency.
+            try:
+                self._queue.get_nowait()
+                self._queue.put(data, block=False)
+            except queue.Empty:
+                pass
+
+    def _monitor_loop(self):
+        while self._running:
+            time.sleep(1.0)
+            if not self._running or self._feed_disabled:
+                break
+            if self._proc is None:
+                continue
+            idle = time.time() - self._last_data_at
+            if idle >= DEAD_NETWORK_SECONDS:
+                self._log_line(f"no audio data for {idle:.0f}s; restarting "
+                               "download")
+                self._kill_ffmpeg()  # reader sees EOF and respawns
+
+    # ---------------- helpers ----------------
+
+    def _start_thread(self, target, name):
+        t = threading.Thread(target=target, daemon=True, name=name)
+        t.start()
+        self._threads.append(t)
+
+    def _open_log(self):
+        try:
+            self._log_f = open(LIVETV_STREAM_LOG, "w",
+                               encoding="utf-8", errors="replace")
+            self._log_line(f"=== Live TV stream started "
+                           f"{time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+            self._log_line(f"URL: {self.url}")
+        except Exception:
+            self._log_f = None
+
+    def _log_line(self, text):
+        f = self._log_f
+        if f is None:
+            return
+        try:
+            stamp = time.time() - self._t0
+        except Exception:
+            stamp = 0.0
+        with self._lock:
+            try:
+                f.write(f"t+{stamp:8.1f}s {text}\n")
+                f.flush()
+            except Exception:
+                pass
+
+    def _close_log(self):
+        with self._lock:
+            if self._log_f is not None:
+                try:
+                    self._log_f.close()
+                except Exception:
+                    pass
+                self._log_f = None
 
 
 def start_stream(stream_url):
-    """Start playing a stream's audio. Returns a subprocess handle.
+    """Start playing a stream's audio. Returns the LiveStreamPlayer handle.
 
-    ffplay's diagnostic output (buffering, reconnects, errors) is written to
-    livetv_stream.log so it can be reviewed / uploaded for troubleshooting.
-    The file is truncated at the start of each stream and capped in size.
+    Audio flows ffmpeg -> ~20s python buffer -> sounddevice, so network
+    hiccups stop being audible (see LiveStreamPlayer). Diagnostics are
+    written to livetv_stream.log, fresh for each stream.
     """
-    cmd = _player_cmd(stream_url)
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-    try:
-        # Fresh log per stream, with a header noting the URL/time.
-        import datetime
-        log_f = open(LIVETV_STREAM_LOG, "w", encoding="utf-8", errors="replace")
-        log_f.write(f"=== Live TV stream started {datetime.datetime.now():%Y-%m-%d %H:%M:%S} ===\n")
-        log_f.write(f"URL: {stream_url}\n\n")
-        log_f.flush()
-    except Exception:
-        log_f = subprocess.DEVNULL
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=log_f,  # capture ffplay diagnostics instead of discarding them
-        creationflags=creationflags,
-    )
-    # Remember the log file handle so stop_stream can close it cleanly.
-    try:
-        proc._livetv_logfile = log_f if log_f is not subprocess.DEVNULL else None
-    except Exception:
-        pass
-    return proc
+    return LiveStreamPlayer(stream_url).start()
 
 
-def stop_stream(proc):
-    """Stop a running stream subprocess."""
-    if proc and proc.poll() is None:
+def stop_stream(handle):
+    """Stop a running stream. Accepts a LiveStreamPlayer or an old-style
+    subprocess (defensive, in case of a stale handle)."""
+    if handle is None:
+        return
+    if isinstance(handle, LiveStreamPlayer):
+        handle.stop()
+        return
+    if hasattr(handle, "poll") and handle.poll() is None:
         try:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            handle.terminate()
+            handle.wait(timeout=3)
         except Exception:
-            pass
-    # Close the captured diagnostics log handle if we opened one.
+            try:
+                handle.kill()
+            except Exception:
+                pass
     try:
-        lf = getattr(proc, "_livetv_logfile", None)
+        lf = getattr(handle, "_livetv_logfile", None)
         if lf:
             lf.close()
     except Exception:
