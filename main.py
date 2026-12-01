@@ -300,6 +300,7 @@ _WORK_COMMANDS = (
     'download_youtube', 'download_first', 'download_all',
     'download_status', 'cancel_downloads',
     'play_channel', 'play_live_tv', 'play_live_channel',
+    'play_season',
     'search_live_channels', 'stop_live_tv',
     'list_shows', 'list_channels', 'whats_next',
     'livetv_guide', 'fix_mixed_channels',
@@ -409,6 +410,26 @@ class PlayerFrame(wx.Frame):
         
         self.is_voice_listening = False
         self.wake_word_mode = False
+        # Samantha on/off switch, Ashley 2026-12-01: when she
+        # opens Audio Vault TV and wants to do things manually
+        # (menus, buttons, typing, NVDA), she can switch
+        # Samantha off. Read from config.ini now, before the
+        # UI is built, so the button starts with the right
+        # label and the greeting knows whether to speak.
+        self._samantha_off = self._samantha_off_saved()
+        # Generation of the reading currently being spoken.
+        # _stop_reading_list bumps it, and a TTS thread from
+        # an older generation must not play its file after
+        # she stopped the list (see _edge_tts_read).
+        self._reading_generation = 0
+        # True after "Stop reading the list" until she asks
+        # for the list again ("list shows"). While True, no
+        # list or guide reading starts by itself.
+        self._stop_list_reading = False
+        # What NVDA quiet was before Samantha was switched
+        # off, so switching her back on restores it instead
+        # of overruling a choice Ashley made herself.
+        self._nvda_quiet_before_samantha_off = None
         # Ashley, 2026-11-26: "make it so that it listens to me
         # and responds every time I ask it something." Once
         # Samantha hears a command, she keeps listening for the
@@ -563,6 +584,21 @@ class PlayerFrame(wx.Frame):
         self._bg_cancel_requested = False
         
         self._create_ui()
+        # Persisted off: Samantha stays off until Ashley
+        # switches her back on. NVDA quiet must NOT engage
+        # in that case, or Ashley would hear nothing at all
+        # — no Samantha, no NVDA — and the manual controls
+        # would be unusable. _enable_nvda_quiet (CallLater
+        # below) checks _nvda_quiet_wanted, so False here
+        # keeps NVDA talking from the start.
+        if getattr(self, "_samantha_off", False):
+            self._nvda_quiet_wanted = False
+            self._update_samantha_button()
+            try:
+                self.status_label.SetLabel(
+                    "Samantha is off. Manual mode.")
+            except Exception:
+                pass
         self._bind_hotkeys()
         
         t3 = time.time()
@@ -698,6 +734,25 @@ class PlayerFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._toggle_voice_listening, voice_listen_item)
         wake_word_item = controls_menu.Append(wx.ID_ANY, "Wake Word Mode\tCtrl+Shift+W", "Toggle continuous wake word listening")
         self.Bind(wx.EVT_MENU, self._toggle_wake_word_mode, wake_word_item)
+        # Samantha on/off switch, Ashley 2026-12-01: a menu
+        # way to do exactly what the "Turn Samantha off"
+        # button does, so she can reach it by keyboard menu
+        # too. The label is flipped by
+        # _update_samantha_button to match the button.
+        samantha_toggle_item = controls_menu.Append(wx.ID_ANY, "Turn Samantha Off\tCtrl+Shift+A", "Switch Samantha off so you can use the menus and buttons yourself; press again to switch her back on")
+        self.Bind(wx.EVT_MENU, self._toggle_samantha, samantha_toggle_item)
+        self._samantha_menu_item = samantha_toggle_item
+        # "Stop reading the list", Ashley 2026-12-01: for
+        # after a show is already playing. Same action as
+        # the button of that name (see _stop_reading_list).
+        stop_list_item = controls_menu.Append(wx.ID_ANY, "Stop Reading the List\tCtrl+Shift+Z", "Stop Samantha reading the show list right now, without stopping the show or switching channels")
+        self.Bind(wx.EVT_MENU, self._stop_reading_list, stop_list_item)
+        self._stop_list_menu_item = stop_list_item
+        # Season switcher, Ashley 2026-12-01: menu way to do
+        # exactly what the "Switch season" button does.
+        season_item = controls_menu.Append(wx.ID_ANY, "Switch to a Season\tCtrl+Shift+E", "Switch to a season of the show that is playing; only seasons you have are listed")
+        self.Bind(wx.EVT_MENU, self._on_switch_season, season_item)
+        self._season_menu_item = season_item
         tv_guide_item = controls_menu.Append(wx.ID_ANY, "What's Coming Up Next\tCtrl+Shift+G", "Hear the TV guide: what is playing now and what comes up next")
         self.Bind(wx.EVT_MENU, self._on_tv_guide, tv_guide_item)
         controls_menu.AppendSeparator()
@@ -840,6 +895,52 @@ class PlayerFrame(wx.Frame):
         self.status_label = wx.StaticText(panel, label="Press Ctrl+T to create a channel")
         sizer.Add(self.status_label, 0, wx.ALL, 10)
 
+        # Samantha on/off switch, Ashley 2026-12-01: "whenever
+        # I open the TV if I want to do anything manually can
+        # we add like a button to switch off Samantha?" A real
+        # wxPython button, so NVDA reads its label, placed
+        # right after the status line and before the "Type to
+        # Samantha" box — the first button Tab reaches, and
+        # one Shift+Tab back from the box where focus starts.
+        # The label flips with the state (see
+        # _update_samantha_button): "Turn Samantha off" while
+        # she is on, "Turn Samantha on" while she is off, so
+        # the same button always switches her back on again.
+        self.samantha_button = wx.Button(
+            panel, label="Turn Samantha off")
+        self.samantha_button.SetToolTip(
+            "Turn Samantha off. Shortcut Ctrl+Shift+A. "
+            "Press again to turn her back on.")
+        self.samantha_button.Bind(wx.EVT_BUTTON, self._toggle_samantha)
+        sizer.Add(self.samantha_button, 0, wx.ALL, 10)
+        # "Stop reading the list", Ashley 2026-12-01: for
+        # after a show is already in the middle of playing.
+        # Stops Samantha reading the show list right away,
+        # without stopping the show and without switching
+        # channels (see _stop_reading_list). Next to the
+        # Samantha button, so both are found together.
+        self.stop_list_button = wx.Button(
+            panel, label="Stop reading the list")
+        self.stop_list_button.SetToolTip(
+            "Stop Samantha reading the show list right now. "
+            "Shortcut Ctrl+Shift+Z. The show keeps playing.")
+        self.stop_list_button.Bind(wx.EVT_BUTTON, self._stop_reading_list)
+        sizer.Add(self.stop_list_button, 0, wx.ALL, 10)
+        # Season switcher, Ashley 2026-12-01: "Can we make it
+        # so that I can switch to the season I want?" A real
+        # wxPython button, next to the other two, that opens a
+        # dialog listing only the seasons she actually has for
+        # the show that is playing, with arrow keys and Enter
+        # to pick (see _on_switch_season).
+        self.season_button = wx.Button(
+            panel, label="Switch season")
+        self.season_button.SetToolTip(
+            "Switch to a season of the show that is playing. "
+            "Shortcut Ctrl+Shift+E. Only seasons you have "
+            "are listed.")
+        self.season_button.Bind(wx.EVT_BUTTON, self._on_switch_season)
+        sizer.Add(self.season_button, 0, wx.ALL, 10)
+
         # Type to Samantha: a text box, so Ashley can type a
         # command when Samantha cannot hear her (Ashley,
         # 2026-11-26: "I still want the text box just in case
@@ -879,6 +980,25 @@ class PlayerFrame(wx.Frame):
         # the box.
         if ctrl and shift and keycode == ord('B'):
             self._toggle_voice_listening()
+            return
+        # Samantha on/off switch, Ashley 2026-12-01:
+        # Ctrl+Shift+A is free (B, W, G, S, Q, L, F, T, M,
+        # N, Y, V, X, D, R, O, U are all taken). Handled
+        # first, like B/W/Q, so it works from anywhere —
+        # including while typing in the command box.
+        if ctrl and shift and keycode == ord('A'):
+            self._toggle_samantha()
+            return
+        # "Stop reading the list", Ashley 2026-12-01:
+        # Ctrl+Shift+Z is free too. Same early handling.
+        if ctrl and shift and keycode == ord('Z'):
+            self._stop_reading_list()
+            return
+        # Season switcher, Ashley 2026-12-01: Ctrl+Shift+E
+        # (sEason) is free — S is taken by Toggle Sounds.
+        # Same early handling, works while typing too.
+        if ctrl and shift and keycode == ord('E'):
+            self._on_switch_season()
             return
         if ctrl and shift and keycode == ord('W'):
             self._toggle_wake_word_mode()
@@ -1569,7 +1689,38 @@ class PlayerFrame(wx.Frame):
                 # Load channel but start from index 0
                 channel_data = self.channels.get_current_channel_data()
                 if channel_data and channel_data['folders']:
-                    self.playlist.add_folders(channel_data['folders'])
+                    # Use the cached playlist first, like
+                    # _load_current_channel does: it is the
+                    # list of files that are really there, and
+                    # it works even when a folder cannot be
+                    # scanned right now. Only if every cached
+                    # file is gone is the folder rescanned.
+                    # The season switcher relies on this: it
+                    # switches to a different show and then
+                    # jumps to a season inside it.
+                    cached_playlist = channel_data.get('cached_playlist')
+                    if cached_playlist:
+                        self.playlist.load_from_cache(
+                            channel_data['folders'], cached_playlist)
+                        if not self.playlist.playlist:
+                            self.playlist.add_folders(
+                                channel_data['folders'])
+                    else:
+                        self.playlist.add_folders(
+                            channel_data['folders'])
+                    # Files unmixed out of this channel stay
+                    # out: a rescan must not put them back in
+                    # (see _load_current_channel).
+                    removed_names = set(
+                        channel_data.get("mixed_files_removed") or [])
+                    if removed_names and self.playlist.playlist:
+                        before = len(self.playlist.playlist)
+                        self.playlist.playlist = [
+                            (i, fp) for i, fp in self.playlist.playlist
+                            if fp.name not in removed_names]
+                        if len(self.playlist.playlist) != before:
+                            self.channels.update_current_channel(
+                                cached_playlist=self.playlist.get_cache_data())
                     self.playlist.set_index(0)  # Start from beginning
                     if self._load_current_file():
                         self.player.paused_position = 0
@@ -1589,6 +1740,308 @@ class PlayerFrame(wx.Frame):
             self._answer_in_samantha_voice(msg)
         self.timer.Start(100)
     
+    # ---- Season switcher (Ashley, 2026-12-01) ----
+    def _tell_ashley(self, msg):
+        """Say a message in Samantha's voice, or NVDA if off.
+
+        Status line first, always. Then Samantha's voice
+        (gated off when she is switched off — see
+        _answer_in_samantha_voice). When she is off, NVDA
+        says it instead: NVDA quiet was turned off with her,
+        so speak() is heard.
+        """
+        try:
+            self.status_label.SetLabel(msg)
+        except Exception:
+            pass
+        self._answer_in_samantha_voice(msg)
+        if self._samantha_is_off():
+            try:
+                speak(msg)
+            except Exception:
+                pass
+
+    def _season_number_of_name(self, name):
+        """Season number in a folder or file name, or None.
+
+        Reuses the bugs 1-6 parsing: season_range's
+        season_number_of ("Season 02", "season three") and
+        library_seasons' seasons_from_names (which also
+        reads "S02E01"). "Young Sheldon - Season 02 (2018)"
+        -> 2. A name with no season in it -> None.
+        """
+        if not name:
+            return None
+        if SEASON_RANGE_AVAILABLE and season_number_of is not None:
+            try:
+                found = season_number_of(name)
+            except Exception:
+                found = None
+            if found is not None:
+                return found
+        if LIBRARY_CHECK_AVAILABLE and seasons_from_names is not None:
+            try:
+                found = seasons_from_names([name])
+            except Exception:
+                found = None
+            if found:
+                return next(iter(found))
+        return None
+
+    def _playlist_seasons(self, playlist=None):
+        """{season: first playlist index} for a playlist.
+
+        Only seasons she actually has are listed: a season
+        is in the map only when a folder or file in this
+        playlist is named for it. Files with no season in
+        their name belong to no season and cannot be reached
+        by a season switch.
+        """
+        pl = playlist if playlist is not None else self.playlist
+        seasons = {}
+        if pl is None:
+            return seasons
+        entries = getattr(pl, "playlist", None) or []
+        folders = getattr(pl, "folders", None) or []
+        for idx, entry in enumerate(entries):
+            try:
+                folder_idx, filepath = entry
+            except Exception:
+                continue
+            season = None
+            try:
+                folder_name = Path(folders[folder_idx]).name
+            except Exception:
+                folder_name = ""
+            season = self._season_number_of_name(folder_name)
+            if season is None:
+                season = self._season_number_of_name(
+                    Path(filepath).name)
+            if season is not None and season not in seasons:
+                seasons[season] = idx
+        return seasons
+
+    def _seasons_of_channel(self, channel_name):
+        """Seasons a channel has, without switching to it.
+
+        Used before switching to a different show, so asking
+        for a season she does not have leaves the show that
+        is playing alone. The channel's cached playlist is
+        read first (no disk walk, same cache
+        _load_current_channel uses); only if there is no
+        cache are the channel's folders scanned.
+        """
+        if not channel_name:
+            return {}
+        try:
+            channel_map = getattr(self.channels, "channels", None) or {}
+            data = channel_map.get(channel_name) or {}
+        except Exception:
+            return {}
+        cached = (data or {}).get("cached_playlist")
+        if cached:
+            try:
+                tmp = PlaylistManager()
+                tmp.load_from_cache(
+                    (data or {}).get("folders", []) or [], cached)
+                seasons = self._playlist_seasons(tmp)
+                if seasons:
+                    return seasons
+            except Exception:
+                pass
+        folders = (data or {}).get("folders", []) or []
+        if folders:
+            try:
+                tmp = PlaylistManager()
+                tmp.add_folders(folders)
+                return self._playlist_seasons(tmp)
+            except Exception:
+                return {}
+        return {}
+
+    def _switch_to_season(self, season, show_name=None):
+        """Play a season she has, from its first episode.
+
+        Ashley, 2026-12-01: "Can we make it so that I can
+        switch to the season I want?" Pick a show she already
+        has, pick the season she wants, and start at that
+        season's first episode — not season 1, and not by
+        waiting through earlier seasons. Stays on the same
+        show/channel and plays that season in order. It does
+        NOT skip to another channel and does NOT restart the
+        list reading.
+        If she asks for a season she does not have, Samantha
+        says so in her own voice (or NVDA status if Samantha
+        is off) and says which seasons she does have — and
+        nothing changes: the show that is playing keeps
+        playing, no channel switch, no different show.
+        Returns True when the season started playing.
+        """
+        try:
+            season = int(season)
+        except Exception:
+            # A word number ("three") means the same season:
+            # reuse the bugs 1-6 season parsing (it needs the
+            # word "season" in front of the number).
+            word = str(season)
+            season = None
+            if SEASON_RANGE_AVAILABLE and parse_single_season is not None:
+                try:
+                    season = parse_single_season("season " + word)
+                except Exception:
+                    season = None
+        if season is None or season <= 0:
+            msg = ("I didn't hear which season, Ashley. Say it "
+                   "like: play Young Sheldon season 3.")
+            self._tell_ashley(msg)
+            return False
+        if show_name:
+            target = self._find_local_channel(show_name)
+            if not target:
+                msg = (f"You don't have a channel called "
+                       f"{show_name}, so I didn't change anything.")
+                self._tell_ashley(msg)
+                return False
+        else:
+            target = getattr(self.channels, "current_channel", None)
+            if not target:
+                msg = ("No show is selected, Ashley. Pick a show "
+                       "first, then switch season.")
+                self._tell_ashley(msg)
+                return False
+        # A different show: check its seasons BEFORE touching
+        # the show that is playing, so a season she does not
+        # have there leaves the current show alone.
+        if target != getattr(self.channels, "current_channel", None):
+            owned = self._seasons_of_channel(target)
+            if season not in owned:
+                if owned and format_season_list is not None:
+                    have = format_season_list(sorted(owned))
+                    msg = (f"I don't have season {season} of "
+                           f"{target}, Ashley. You have {have}.")
+                elif owned:
+                    have = ", ".join(str(s) for s in sorted(owned))
+                    msg = (f"I don't have season {season} of "
+                           f"{target}, Ashley. You have seasons "
+                           f"{have}.")
+                else:
+                    msg = (f"I don't have season {season} of "
+                           f"{target}, Ashley.")
+                self._tell_ashley(msg)
+                return False
+            try:
+                self._save_current_channel_state()
+            except Exception:
+                pass
+            # Loads the channel at its beginning but does not
+            # play yet — the season index is set below.
+            self._switch_to_channel(target, start_from_beginning=True)
+            if not self.playlist.get_current():
+                msg = (f"You have {target}, but there is "
+                       "nothing to play.")
+                self._tell_ashley(msg)
+                return False
+        # Same show from here on (either it already was, or
+        # it has just been loaded above).
+        seasons = self._playlist_seasons()
+        if season not in seasons:
+            if seasons and format_season_list is not None:
+                have = format_season_list(sorted(seasons))
+                msg = (f"I don't have season {season} of {target}, "
+                       f"Ashley. You have {have}.")
+            elif seasons:
+                have = ", ".join(str(s) for s in sorted(seasons))
+                msg = (f"I don't have season {season} of {target}, "
+                       f"Ashley. You have seasons {have}.")
+            else:
+                msg = (f"I don't have season {season} of {target}, "
+                       "Ashley, and I can't tell which seasons "
+                       "you have for it.")
+            self._tell_ashley(msg)
+            return False
+        try:
+            self._save_current_channel_state()
+        except Exception:
+            pass
+        self.playlist.set_index(seasons[season])
+        try:
+            self.player.paused_position = 0
+        except Exception:
+            pass
+        if self._load_current_file():
+            try:
+                self.player.play()
+            except Exception:
+                pass
+            self._update_display()
+            try:
+                self._save_current_channel_state()
+            except Exception:
+                pass
+            msg = (f"Now playing season {season} of {target}: "
+                   + self._spoken_episode(
+                       self.playlist.get_current_file_name(), target)
+                   + ".")
+            self._tell_ashley(msg)
+            return True
+        msg = (f"I could not play season {season} of {target}, "
+               "Ashley. Check if your external drive is connected.")
+        self._tell_ashley(msg)
+        return False
+
+    def _on_switch_season(self, event=None):
+        """Switch to a season, picked from a dialog.
+
+        Ashley, 2026-12-01: a manual way to pick the season
+        she wants. A wx SingleChoiceDialog — the same kind of
+        dialog as the channel list — listing only the seasons
+        she actually has for the show that is playing, with
+        arrow keys to move and Enter to pick. The current
+        season starts selected. Picking one plays that season
+        from its first episode (see _switch_to_season); Escape
+        or Cancel changes nothing. Works with Samantha off:
+        the dialog is NVDA-readable and the answer goes to
+        the status line and NVDA.
+        """
+        channel = getattr(self.channels, "current_channel", None)
+        if not channel:
+            msg = ("No show is selected, Ashley. Pick a show "
+                   "first, then switch season.")
+            self._tell_ashley(msg)
+            return
+        seasons = self._playlist_seasons()
+        if not seasons:
+            msg = (f"I can't tell which seasons you have for "
+                   f"{channel}, Ashley. The folders are not "
+                   "named by season.")
+            self._tell_ashley(msg)
+            return
+        ordered = sorted(seasons)
+        items = [f"Season {n}" for n in ordered]
+        dlg = wx.SingleChoiceDialog(
+            self, f"Switch to a season of {channel}:",
+            "Switch Season", items)
+        try:
+            current_season = self._season_number_of_name(
+                self.playlist.get_current_folder_name())
+            if current_season is None:
+                current_season = self._season_number_of_name(
+                    self.playlist.get_current_file_name())
+            if current_season in ordered:
+                dlg.SetSelection(ordered.index(current_season))
+        except Exception:
+            pass
+        if dlg.ShowModal() == wx.ID_OK:
+            try:
+                chosen = ordered[dlg.GetSelection()]
+            except Exception:
+                chosen = None
+            dlg.Destroy()
+            if chosen is not None:
+                self._switch_to_season(chosen)
+        else:
+            dlg.Destroy()
+
     def _on_timer(self, event):
         """Timer callback for position updates and auto-advance"""
         try:
@@ -1773,9 +2226,16 @@ class PlayerFrame(wx.Frame):
                         
                         # Save current channel state, then switch
                         self._save_current_channel_state()
-                        
-                        # Use delayed call to switch and play
-                        wx.CallLater(500, self._auto_advance_to_next_channel)
+
+                        # Use delayed call to switch and play.
+                        # Mid-play rule, Ashley 2026-12-01: the
+                        # channel name is passed along, so if she
+                        # changes channel herself, or resumes
+                        # playback, in those 500 ms, the delayed
+                        # switch does not fire any more (see
+                        # _auto_advance_to_next_channel).
+                        wx.CallLater(500, self._auto_advance_to_next_channel,
+                                     self.channels.current_channel)
         except Exception as e:
             self.logger.log_error(f"Timer error: {e}")
             self.status_label.SetLabel(f"Playback error: {e}")
@@ -1982,7 +2442,7 @@ class PlayerFrame(wx.Frame):
         else:
             dlg.Destroy()
     
-    def _stop_all_listening(self):
+    def _stop_all_listening(self, speak=True):
         """Turn every listening mode off: the one-time
         press-to-talk turn and wake-word mode.
 
@@ -1993,6 +2453,10 @@ class PlayerFrame(wx.Frame):
         Used by "Samantha, stop listening" and by a second
         Ctrl+Shift+B press. Samantha says so, in her own
         voice, so Ashley hears that the microphone is off.
+        speak=False is only for the Samantha off switch
+        (see _toggle_samantha): then she must NOT speak at
+        all — the status line says she is off instead, and
+        any clip still playing is cut off.
         """
         self.is_voice_listening = False
         self._want_continuous = False
@@ -2004,12 +2468,31 @@ class PlayerFrame(wx.Frame):
                 self.voice.stop_listening()
         except Exception:
             pass
+        if not speak:
+            try:
+                self._stop_samantha_voice_now()
+            except Exception:
+                pass
+            try:
+                self.status_label.SetLabel(
+                    "Samantha is off. Manual mode.")
+            except Exception:
+                pass
+            return
         msg = "I'm not listening any more, Ashley."
         self.status_label.SetLabel(msg)
         self._answer_in_samantha_voice(msg)
 
     def _toggle_voice_listening(self):
         """Toggle voice control listening"""
+        if self._samantha_is_off():
+            # Samantha is switched off: no listening, and no
+            # Samantha voice to say so — the status line is
+            # read by NVDA (quiet was turned off with her).
+            self.status_label.SetLabel(
+                "Samantha is off. Manual mode. Press Turn "
+                "Samantha on to use voice commands, Ashley.")
+            return
         if not self.voice_available:
             # Ashley, 2026-11-27: pressing Ctrl+Shift+B when
             # listening is not available used to answer only
@@ -2065,6 +2548,8 @@ class PlayerFrame(wx.Frame):
         chimes=True rings the high-then-low wake chimes, for
         that fresh press.
         """
+        if self._samantha_is_off():
+            return
         self.is_voice_listening = True
         if chimes:
             self._play_wake_chimes()
@@ -2489,7 +2974,10 @@ class PlayerFrame(wx.Frame):
             # choose a channel". Samantha reads the shows,
             # so Ashley can pick one by name. Heard even with
             # NVDA quiet on (see _speak_and_requiet).
-            self._speak_and_requiet(self._speak_show_list)
+            # Ashley, 2026-12-01: this is the explicit ask —
+            # it clears a "Stop reading the list" first, so
+            # the list reads again only when she asks for it.
+            self._list_shows_on_request()
             return
         elif command == 'play_live_tv':
             # "Samantha, play live TV" - a favourite live channel
@@ -2558,6 +3046,27 @@ class PlayerFrame(wx.Frame):
             self.status_label.SetLabel(msg)
             self._speak_and_requiet(
                 lambda: self._say_in_samantha_voice(msg))
+            return
+        elif command == 'play_season':
+            # Season switcher, Ashley 2026-12-01: "play Young
+            # Sheldon season 3", "play Classic Doctor Who
+            # season 8". query is (show, season). If the show
+            # does not have that season, _switch_to_season
+            # says so and changes nothing.
+            if isinstance(query, (tuple, list)) and len(query) == 2:
+                self._switch_to_season(query[1], query[0])
+            else:
+                msg = ("I didn't hear which season, Ashley. "
+                       "Say it like: play Young Sheldon season 3.")
+                self.status_label.SetLabel(msg)
+                self._answer_in_samantha_voice(msg)
+            return
+        elif command == 'switch_season':
+            # Season switcher, Ashley 2026-12-01: "switch to
+            # season 5" while a show is playing — the season
+            # of the show that is already playing. query is
+            # the season number.
+            self._switch_to_season(query)
             return
         elif command == 'play_pause':
             # The helper announces itself in Samantha's voice
@@ -2849,6 +3358,11 @@ class PlayerFrame(wx.Frame):
     
     def _toggle_wake_word_mode(self, event=None):
         """Toggle wake word listening mode"""
+        if self._samantha_is_off():
+            self.status_label.SetLabel(
+                "Samantha is off. Manual mode. Press Turn "
+                "Samantha on to use voice commands, Ashley.")
+            return
         if not self.voice_available:
             # Same as _toggle_voice_listening above: try to
             # create voice control now, and if that fails say
@@ -3092,6 +3606,260 @@ class PlayerFrame(wx.Frame):
             self.status_label.SetLabel(msg)
             speak(msg)
         dlg.Destroy()
+
+    # ---- Samantha on/off switch (Ashley, 2026-12-01) ----
+    def _samantha_off_saved(self):
+        """True when config.ini says Samantha is switched off.
+
+        Same pattern as _sounds_enabled: [settings]
+        samantha_off = true/false in config.ini, next to
+        main.py on her PC. config.ini is never pushed to
+        GitHub, so her choice stays hers. Missing file or
+        missing key means on, as before.
+        """
+        import configparser
+        config = configparser.ConfigParser()
+        config_path = Path(__file__).parent / "config.ini"
+        try:
+            config.read(config_path)
+            return config.getboolean("settings", "samantha_off",
+                                     fallback=False)
+        except Exception:
+            return False
+
+    def _save_samantha_off(self, off):
+        """Save the Samantha on/off choice to config.ini."""
+        import configparser
+        config_path = Path(__file__).parent / "config.ini"
+        config = configparser.ConfigParser()
+        config.read(config_path)
+        if "settings" not in config:
+            config["settings"] = {}
+        config["settings"]["samantha_off"] = str(bool(off))
+        try:
+            with open(config_path, "w") as f:
+                config.write(f)
+            return True
+        except Exception:
+            return False
+
+    def _samantha_is_off(self):
+        """True while Samantha is switched off."""
+        return bool(getattr(self, "_samantha_off", False))
+
+    def _show_is_playing(self):
+        """True while a show is in the middle of playing."""
+        try:
+            player = getattr(self, "player", None)
+            if player is None:
+                return False
+            return bool(getattr(player, "is_playing", False))
+        except Exception:
+            return False
+
+    def _update_samantha_button(self):
+        """Sync the Samantha button and menu label to the state.
+
+        Off: "Turn Samantha on" — the same button switches
+        her back on. On: "Turn Samantha off". The shortcut
+        is in the menu label both ways, so NVDA reads it.
+        """
+        off = self._samantha_is_off()
+        try:
+            if getattr(self, "samantha_button", None) is not None:
+                self.samantha_button.SetLabel(
+                    "Turn Samantha on" if off else "Turn Samantha off")
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_samantha_menu_item", None) is not None:
+                self._samantha_menu_item.SetItemLabel(
+                    "Turn Samantha On\tCtrl+Shift+A" if off
+                    else "Turn Samantha Off\tCtrl+Shift+A")
+        except Exception:
+            pass
+
+    def _stop_samantha_voice_now(self):
+        """Cut off anything Samantha is saying, right now.
+
+        Cancels the queued clips, stops the clip player
+        (Samantha's own channel only — the show plays on
+        the AudioPlayer music stream, so it keeps playing),
+        drops a pending reading, and bumps the reading
+        generation so a TTS thread that is still synthesising
+        a list does not play its file when it finishes (see
+        _edge_tts_read / _play_dynamic_wav). Does not touch
+        the playlist or the channel.
+        """
+        try:
+            timer = getattr(self, "_pending_voice_command_timer", None)
+            if timer is not None:
+                try:
+                    timer.Stop()
+                except Exception:
+                    pass
+            self._pending_voice_command_timer = None
+        except Exception:
+            pass
+        try:
+            self._cancel_samantha_queue()
+        except Exception:
+            pass
+        try:
+            from audio_player import clip_player
+            clip_player().stop()
+        except Exception:
+            pass
+        self._pending_reading_text = None
+        self._samantha_reading = False
+        try:
+            self._reading_generation = (
+                int(getattr(self, "_reading_generation", 0)) + 1)
+        except Exception:
+            self._reading_generation = 1
+
+    def _toggle_samantha(self, event=None):
+        """Switch Samantha off, or back on again, same button.
+
+        Ashley, 2026-12-01: "whenever I open the TV if I
+        want to do anything manually can we add like a button
+        to switch off Samantha?" — and, on being asked,
+        "switch her on again?" — yes, the same button does
+        both. Off means: she does not listen, does not greet,
+        does not speak, does not read the list or the guide,
+        and does not start listening by itself. Manual
+        controls, menus, playback, typing and NVDA still work.
+        Turning her off also turns NVDA quiet off (so NVDA
+        can read the manual controls — with NVDA quiet on
+        she would hear nothing at all), and remembers what
+        NVDA quiet was, so turning her back on restores it.
+        Turning her back on does NOT greet her, read the
+        list, or start listening by itself: Samantha only
+        speaks again to confirm she is back on, and listens
+        only when Ashley presses Ctrl+Shift+B (one turn) or
+        Ctrl+Shift+W (always listening), per the bugs 1-6
+        rules. The choice is saved to config.ini, so she
+        stays off next time the app opens until Ashley
+        switches her back on.
+        """
+        off = not self._samantha_is_off()
+        self._samantha_off = off
+        self._save_samantha_off(off)
+        self._update_samantha_button()
+        if off:
+            # Remember whether NVDA quiet was WANTED before
+            # Samantha was switched off — not the global
+            # _NVDA_QUIET flag, which may still be False in
+            # the first half second before quiet engages, even
+            # though the app's normal state is quiet on. Her
+            # own choice (Ctrl+Shift+Q) is what must be
+            # restored when she switches Samantha back on.
+            self._nvda_quiet_before_samantha_off = bool(
+                getattr(self, "_nvda_quiet_wanted", True))
+            # Stop listening silently (see _stop_all_listening
+            # with speak=False): no Samantha voice at all.
+            self._stop_all_listening(speak=False)
+            self._stop_samantha_voice_now()
+            try:
+                self._nvda_quiet_wanted = False
+                set_nvda_quiet(False)
+                try:
+                    self._nvda_quiet_menu_item.Check(False)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            msg = "Samantha is off. Manual mode."
+            try:
+                self.status_label.SetLabel(msg)
+            except Exception:
+                pass
+            # NVDA itself says it (Samantha must not speak):
+            # NVDA quiet was just turned off above, so this
+            # is heard. If NVDA is not there, the status
+            # line above still carries the words.
+            try:
+                speak(msg + " Ashley.")
+            except Exception:
+                pass
+        else:
+            # Back on: restore NVDA quiet to what it was
+            # before she was switched off, and confirm in
+            # Samantha's own voice. No greeting, no list,
+            # no listening started here.
+            before = getattr(
+                self, "_nvda_quiet_before_samantha_off", None)
+            if before:
+                try:
+                    self._nvda_quiet_wanted = True
+                    set_nvda_quiet(True)
+                    try:
+                        self._nvda_quiet_menu_item.Check(True)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            msg = ("Samantha is on, Ashley. Press Ctrl+Shift+B "
+                   "to talk to her.")
+            try:
+                self.status_label.SetLabel(msg)
+            except Exception:
+                pass
+            self._answer_in_samantha_voice(msg)
+
+    def _stop_reading_list(self, event=None):
+        """Stop Samantha reading the show list, right now.
+
+        Ashley, 2026-12-01: for after a show is already in
+        the middle of playing. Pressing this — the button,
+        the Controls menu item, or Ctrl+Shift+Z — stops the
+        list reading immediately, mid-list if needed, and it
+        does NOT start again until she explicitly asks for
+        "list shows". It does NOT stop, pause, or switch the
+        show that is playing: the show is on the AudioPlayer
+        music stream, the list is on Samantha's clip/TTS
+        channel, and only that channel is stopped (see
+        _stop_samantha_voice_now). It does NOT switch
+        channels, and it does not touch the playlist. It
+        also stops the guide that would have followed the
+        list (see _speak_tv_guide_when_free). The same code
+        path is used by the button, the menu item, and the
+        shortcut, so no timer is left running anywhere.
+        While Samantha is switched off there is no list
+        reading to stop, so this just says so on the status
+        line and does nothing else.
+        """
+        if self._samantha_is_off():
+            try:
+                self.status_label.SetLabel(
+                    "Samantha is off. There is no list reading "
+                    "to stop, Ashley.")
+            except Exception:
+                pass
+            return
+        self._stop_list_reading = True
+        self._stop_samantha_voice_now()
+        msg = "Stopped reading the list, Ashley."
+        try:
+            self.status_label.SetLabel(msg)
+        except Exception:
+            pass
+        # One short confirmation in Samantha's own voice —
+        # not the list, just that it stopped. The show keeps
+        # playing underneath: it is on another channel.
+        self._answer_in_samantha_voice(msg)
+
+    def _list_shows_on_request(self, event=None):
+        """Read the show list, because Ashley asked for it.
+
+        The one explicit entry point for "list shows": it
+        clears the stop-list flag first, so a list stopped
+        with "Stop reading the list" stays stopped until
+        this is used. Used by the voice command, the typed
+        command, and the startup list.
+        """
+        self._stop_list_reading = False
+        self._speak_and_requiet(self._speak_show_list)
 
     def _toggle_sounds(self, event=None):
         """Toggle startup/outro sounds on or off"""
@@ -3552,6 +4320,12 @@ class PlayerFrame(wx.Frame):
         sound_file = Path(__file__).parent / "sounds" / filename
         if not sound_file.exists():
             return 0
+        # Samantha off switch, Ashley 2026-12-01: no Samantha
+        # clip while she is off. The TV-remote click
+        # (remote.mp3) is not her voice, so manual channel
+        # changes still click.
+        if self._samantha_is_off() and filename != "remote.mp3":
+            return 0
         self._cancel_samantha_queue()
         try:
             from audio_player import clip_player
@@ -3606,6 +4380,18 @@ class PlayerFrame(wx.Frame):
         path = Path(str(filename_or_path))
         if not path.is_absolute():
             path = Path(__file__).parent / "sounds" / filename_or_path
+        # Samantha off switch / stop-list, Ashley 2026-12-01:
+        # never queue a Samantha clip while she is off, and
+        # never let a clip queued before "Stop reading the
+        # list" play afterwards. Only the reading-finished
+        # callback is still run, so the reading flag clears.
+        if self._samantha_is_off():
+            if after is not None and after == self._clear_samantha_reading:
+                try:
+                    after()
+                except Exception:
+                    pass
+            return
         self._samantha_queue.append((str(path), after))
         if getattr(self, "_samantha_pump_timer", None) is None:
             self._pump_samantha_queue()
@@ -3692,6 +4478,13 @@ class PlayerFrame(wx.Frame):
             self.status_label.SetLabel(text)
         except Exception:
             pass
+        # Samantha off switch, Ashley 2026-12-01: when she is
+        # off, nothing is spoken in her voice at all — no clip,
+        # no reading. The status line above still carries the
+        # words, and NVDA reads it (quiet was turned off with
+        # her). Typed commands still run; only her voice stops.
+        if self._samantha_is_off():
+            return
         if self._samantha_voice_mode() == "edge":
             self._say_in_samantha_voice(text)
             return
@@ -3742,6 +4535,10 @@ class PlayerFrame(wx.Frame):
         still has plenty of time to speak.
         """
         if self._wake_chimes_played:
+            return
+        # Samantha off switch, Ashley 2026-12-01: no chimes
+        # while she is off (listening cannot start then).
+        if self._samantha_is_off():
             return
         self._wake_chimes_played = True
         self._play_samantha_sequence(
@@ -3810,6 +4607,15 @@ class PlayerFrame(wx.Frame):
         """
         # Stop any NVDA speech in progress, so Samantha is the
         # only voice she hears for the greeting.
+        # Samantha off switch, Ashley 2026-12-01: when she is
+        # off at startup, there is no greeting at all — no
+        # "Audio Vault TV", no "Hi Sweetie", no listening.
+        # NVDA is not cancelled either: she is working
+        # manually, so NVDA stays talking. The status line
+        # says she is off.
+        if self._samantha_is_off():
+            self.status_label.SetLabel("Samantha is off. Manual mode.")
+            return
         if NVDA_AVAILABLE and nvda:
             try:
                 nvda.nvdaController_cancelSpeech()
@@ -3859,6 +4665,8 @@ class PlayerFrame(wx.Frame):
         method is kept so the list can still be read on request
         at startup, and it never opens the microphone any more.
         """
+        if getattr(self, "_stop_list_reading", False):
+            return
         self._startup_list_pending = False
         self._speak_and_requiet(self._speak_show_list)
 
@@ -3954,10 +4762,23 @@ class PlayerFrame(wx.Frame):
                 wx.MessageBox(msg, "Channel Not Found", wx.OK | wx.ICON_WARNING)
                 speak(f"Channel {channel_name} not found")
     
-    def _auto_advance_to_next_channel(self):
+    def _auto_advance_to_next_channel(self, _expected_channel=None):
         """Auto-advance to next channel after current finishes"""
         self.logger.log_playback("AUTO-ADVANCE", "Executing auto-advance to next channel")
-        
+        # Mid-play rule, Ashley 2026-12-01: this runs 500 ms
+        # after a channel finished (see _on_timer). If she
+        # changed channel herself in that half second, or
+        # resumed playback, the delayed switch must not fire
+        # — it would cut off what she chose instead.
+        if _expected_channel is not None and (
+                _expected_channel != self.channels.current_channel):
+            self.is_switching_channels = False
+            return
+        if getattr(self, "player", None) is not None and getattr(
+                self.player, "is_playing", False):
+            self.is_switching_channels = False
+            return
+
         # Track how many empty channels we've skipped to avoid infinite loop
         if not hasattr(self, '_advance_attempts'):
             self._advance_attempts = 0
@@ -7256,6 +8077,17 @@ class PlayerFrame(wx.Frame):
         """
         if not text:
             return
+        # Samantha off switch, Ashley 2026-12-01: no reading
+        # at all while she is off. (A stopped list is handled
+        # separately: _stop_reading_list cancels the queue,
+        # stops the clip player, and bumps the reading
+        # generation, so an in-flight list never plays —
+        # this method must NOT block on the stop flag, or
+        # the "Stopped reading the list" confirmation itself,
+        # and every other answer until the next "list shows",
+        # would go silent too.)
+        if self._samantha_is_off():
+            return
         mode = self._samantha_voice_mode()
         if mode in ("fish", "edge"):
             # Set the flag here, on the main thread, before the
@@ -7264,10 +8096,11 @@ class PlayerFrame(wx.Frame):
             # guide waiting for the list, listening re-arming)
             # could see it clear and talk over the reading.
             self._samantha_reading = True
+            _gen = int(getattr(self, "_reading_generation", 0))
             target = (self._fish_tts_read
                       if mode == "fish" else self._edge_tts_read)
             threading.Thread(target=target,
-                             args=(text,), daemon=True).start()
+                             args=(text, _gen), daemon=True).start()
             return
         # No reading voice yet. Never NVDA, never Microsoft.
         self._samantha_reading = True
@@ -7371,7 +8204,7 @@ class PlayerFrame(wx.Frame):
             pass
         return voice, pitch
 
-    def _fish_tts_read(self, text):
+    def _fish_tts_read(self, text, _gen=None):
         """Synthesize text with Fish Audio and play it (thread).
 
         Mirror of _edge_tts_read for the Fish Audio voice.
@@ -7380,6 +8213,10 @@ class PlayerFrame(wx.Frame):
         one reading falls back to the edge reading so the
         list is always read — the bad day costs the voice,
         not the list.
+        _gen is the reading generation this reading belongs
+        to (see _say_in_samantha_voice): if "Stop reading
+        the list" bumped the generation while this thread
+        was synthesising, the file must NOT play afterwards.
         """
         try:
             key, ref = self._fish_settings()
@@ -7404,7 +8241,10 @@ class PlayerFrame(wx.Frame):
                     break
                 time.sleep(0.2)
             words = len(str(text).split())
-            wx.CallAfter(self._play_dynamic_wav, path, words)
+            if (_gen is not None
+                    and _gen != getattr(self, "_reading_generation", 0)):
+                return
+            wx.CallAfter(self._play_dynamic_wav, path, words, 0, _gen)
         except Exception as e:
             try:
                 self.logger.log_error(
@@ -7413,10 +8253,15 @@ class PlayerFrame(wx.Frame):
                 pass
             # One reading in the backup voice, so the list is
             # still read (see _edge_tts_read's own fallback).
-            self._edge_tts_read(text)
+            self._edge_tts_read(text, _gen)
 
-    def _edge_tts_read(self, text):
-        """Synthesize text with Edge TTS and play it (thread)."""
+    def _edge_tts_read(self, text, _gen=None):
+        """Synthesize text with Edge TTS and play it (thread).
+
+        _gen is the reading generation (see _fish_tts_read):
+        a stopped list must not play after it finishes
+        synthesising.
+        """
         try:
             import asyncio
             import edge_tts
@@ -7463,7 +8308,10 @@ class PlayerFrame(wx.Frame):
                     break
                 time.sleep(0.2)
             words = len(str(text).split())
-            wx.CallAfter(self._play_dynamic_wav, path, words)
+            if (_gen is not None
+                    and _gen != getattr(self, "_reading_generation", 0)):
+                return
+            wx.CallAfter(self._play_dynamic_wav, path, words, 0, _gen)
         except Exception as e:
             # Edge TTS failed (no internet, library problem).
             # The reason is written to the app log, in plain
@@ -7963,6 +8811,20 @@ class PlayerFrame(wx.Frame):
             except Exception:
                 pass
         self._edge_install_retry_timer = None
+        # Mid-play rule, Ashley 2026-12-01: a show that is
+        # in the middle of playing must keep playing, and
+        # Samantha must not start talking over it — not even
+        # to say the reading voice is ready, and not to read
+        # a list she was asked for before the show started.
+        # The pending reading is dropped (she can ask for
+        # "list shows" again when she wants it), and the
+        # status line carries the news instead.
+        if self._show_is_playing():
+            if pending:
+                self.status_label.SetLabel(
+                    "My reading voice is ready now, Ashley. "
+                    "Ask me to list your shows when you want it.")
+            return
         if pending:
             self._say_in_samantha_voice(pending)
             return
@@ -7999,6 +8861,11 @@ class PlayerFrame(wx.Frame):
         # nothing — this is what makes Command Prompt
         # unnecessary.
         self._schedule_edge_install_retry()
+        # Mid-play rule, Ashley 2026-12-01: a failed install
+        # must not talk over a show that is in the middle of
+        # playing. The retry above still runs by itself.
+        if self._show_is_playing():
+            return
         if pending:
             self._edge_install_not_ready_said = \
                 getattr(self, "_edge_install_fail_count", 0)
@@ -8595,6 +9462,16 @@ class PlayerFrame(wx.Frame):
         self._vosk_model_explicit = False
         if not getattr(self, "voice_available", False):
             return
+        # Mid-play rule, Ashley 2026-12-01: do not talk over
+        # a show that is in the middle of playing to announce
+        # the listening model is ready. The status line
+        # carries it; she can press Ctrl+Shift+B when she
+        # wants to talk.
+        if self._show_is_playing():
+            self.status_label.SetLabel(
+                "I can hear you now, Ashley. Press Ctrl+Shift+B "
+                "to talk to me.")
+            return
         self._answer_in_samantha_voice(
             "I can hear you now. Ask me to list your shows.",
             "samantha_yes.wav")
@@ -8624,6 +9501,11 @@ class PlayerFrame(wx.Frame):
         """
         self._vosk_model_explicit = False
         self._schedule_vosk_model_retry()
+        # Mid-play rule, Ashley 2026-12-01: a failed model
+        # install must not talk over a show that is in the
+        # middle of playing. The retry above still runs.
+        if self._show_is_playing():
+            return
         if (getattr(self, "_vosk_model_not_ready_said", 0)
                 == getattr(self, "_vosk_model_fail_count", 0)):
             return
@@ -9037,7 +9919,7 @@ class PlayerFrame(wx.Frame):
         threading.Thread(target=self._ensure_requirements, args=(True,),
                          daemon=True).start()
 
-    def _play_dynamic_wav(self, path, words, _retry=0):
+    def _play_dynamic_wav(self, path, words, _retry=0, _gen=None):
         """Play a synthesized reading file, then delete it.
 
         Ashley, 2026-11-26: readings talked over Samantha's
@@ -9046,13 +9928,24 @@ class PlayerFrame(wx.Frame):
         and waits until that channel is free — up to about 12
         seconds — instead of starting over a clip. Shows keep
         playing: they use the AudioPlayer music stream, not the clips.
+        _gen is the reading generation (see _edge_tts_read):
+        if "Stop reading the list" bumped it while this file
+        was waiting, the file is deleted unplayed.
         """
+        if (_gen is not None
+                and _gen != getattr(self, "_reading_generation", 0)):
+            self._samantha_reading = False
+            try:
+                os.unlink(path)
+            except Exception:
+                pass
+            return
         try:
             from audio_player import clip_player
             if clip_player().busy():
                 if _retry < 40:
                     wx.CallLater(300, self._play_dynamic_wav,
-                                 path, words, _retry + 1)
+                                 path, words, _retry + 1, _gen)
                     return
             clip_player().play_file(path)
         except Exception:
@@ -9130,6 +10023,8 @@ class PlayerFrame(wx.Frame):
         the guide intro talked over the list. It no longer
         opens the microphone afterwards.
         """
+        if getattr(self, "_stop_list_reading", False):
+            return
         self._speak_show_list()
         wx.CallLater(500, self._speak_tv_guide_when_free)
 
@@ -9144,6 +10039,12 @@ class PlayerFrame(wx.Frame):
         if getattr(self, "_samantha_reading", False) and _waited_ms < 60000:
             wx.CallLater(1000, self._speak_tv_guide_when_free,
                          _waited_ms + 1000)
+            return
+        # "Stop reading the list", Ashley 2026-12-01: the
+        # guide follows the list, so if she stopped the list
+        # the guide must not start now — not in the middle
+        # of a show, and not at all until she asks for it.
+        if getattr(self, "_stop_list_reading", False):
             return
         self._speak_tv_guide()
 

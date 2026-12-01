@@ -3,6 +3,104 @@ import queue
 import re
 from pathlib import Path
 
+# Season parsing is shared with main.py (season_range.py,
+# the bugs 1-6 fix, 2026-12-01): digits and word numbers
+# ("season 3", "season three"), Young Sheldon = 7 seasons.
+# If the file is missing, fall back to a local parser below.
+try:
+    from season_range import (
+        parse_single_season as _parse_single_season,
+        strip_season_clause as _strip_season_clause,
+        parse_season_range as _parse_season_range,
+    )
+except ImportError:
+    _parse_single_season = _strip_season_clause = None
+    _parse_season_range = None
+
+_SEASON_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20,
+}
+
+
+def _season_token_number(token):
+    """A season token ("3", "03", "three") as an int, or None."""
+    if token is None:
+        return None
+    token = str(token).strip().lower()
+    if token.isdigit():
+        return int(token)
+    return _SEASON_WORDS.get(token)
+
+
+def _parse_season_command(text):
+    """A season-switch request, or None.
+
+    Ashley, 2026-12-01: "Can we make it so that I can
+    switch to the season I want?" — "play Young Sheldon
+    season 3", "play Classic Doctor Who season 8", "play
+    season 3", and "switch to season 5" while a show is
+    playing. Returns ('play_season', (show, season)) when a
+    show is named, or ('switch_season', season) for the show
+    that is already playing. A season range ("season 2
+    through 6") is NOT a switch — ranges are for downloads —
+    so it is left for the play/download handlers. A bare
+    "season 2" is also left alone: after a voice search it
+    is a download choice, not a switch (see main.py).
+    """
+    if not text:
+        return None
+    text = str(text).strip().lower()
+    # A season switch is always asked for with a verb — "play
+    # ... season 3", "switch to season 5". A bare "season 2"
+    # is NOT a switch: after a voice search it is a download
+    # choice (see main.py), so it must reach the fall-through.
+    if not re.match(r"^(?:play|watch|switch|change|go)\b", text):
+        return None
+    season = None
+    rest = None
+    if _parse_single_season is not None:
+        if _parse_season_range is not None and \
+                _parse_season_range(text) is not None:
+            return None
+        season = _parse_single_season(text)
+        if season is not None and _strip_season_clause is not None:
+            rest = _strip_season_clause(text)
+    if season is None:
+        # Fallback when season_range.py is missing.
+        if re.search(r"\bseasons?\s+(?:\w+)\s+"
+                     r"(?:through|thru|to|and|-)\s+(?:\w+)\b", text):
+            return None
+        m = re.search(
+            r"\bseasons?\s+(\d{1,2}|one|two|three|four|five|six"
+            r"|seven|eight|nine|ten|eleven|twelve|thirteen"
+            r"|fourteen|fifteen|sixteen|seventeen|eighteen"
+            r"|nineteen|twenty)\b", text)
+        if not m:
+            return None
+        season = _season_token_number(m.group(1))
+        if season is None:
+            return None
+        rest = re.sub(
+            r"\bseasons?\s+(?:\d{1,2}|one|two|three|four|five"
+            r"|six|seven|eight|nine|ten|eleven|twelve|thirteen"
+            r"|fourteen|fifteen|sixteen|seventeen|eighteen"
+            r"|nineteen|twenty)\b", " ", text)
+        rest = re.sub(r"\s+", " ", rest).strip(" .,")
+    rest = re.sub(
+        r"^(?:play|watch|switch to|change to|go to)(?:\s+|$)", "",
+        rest or "")
+    rest = re.sub(r"^of\s+", "", rest).strip()
+    rest = re.sub(r"\s+channel\s*$", "", rest).strip()
+    rest = re.sub(r"\s+(?:for me|now|please)\s*$", "", rest).strip()
+    if not rest or rest in ("play", "watch", "switch", "switch to",
+                            "change", "change to", "go", "go to", "to"):
+        return ('switch_season', season)
+    return ('play_season', (rest, season))
+
 
 # Ashley, 2026-11-27: voice_control used to import sounddevice and
 # vosk at the top level, so `import voice_control` failed with
@@ -719,6 +817,18 @@ class VoiceControl:
         search = self._parse_search(text)
         if search is not None:
             return search
+
+        # --- Switch season: Ashley, 2026-12-01. "play Young
+        # Sheldon season 3", "switch to season 5" while a show
+        # is playing. Checked before the generic play_channel
+        # below, so "play Young Sheldon season 3" is not
+        # swallowed as a channel called "young sheldon season
+        # 3", which does not exist. Download and search above
+        # already claimed "download ... season 2" and "search
+        # for ... season 2", so those are untouched.
+        season_cmd = _parse_season_command(text)
+        if season_cmd is not None:
+            return season_cmd
 
         # --- Play a named channel/show: Ashley, 2026-11-26.
         # After Samantha reads the list of shows, Ashley picks
