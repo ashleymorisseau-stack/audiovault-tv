@@ -78,6 +78,34 @@ try:
 except ImportError:
     yt = None
     YT_AVAILABLE = False
+try:
+    from season_range import (
+        parse_season_range, parse_single_season,
+        strip_season_clause, season_number_of,
+        filter_results_by_season,
+    )
+    SEASON_RANGE_AVAILABLE = True
+except ImportError:
+    # season_range.py ships with main.py. If it is missing, the
+    # app still opens and voice downloads fall back to the old
+    # single-season behaviour instead of crashing.
+    parse_season_range = parse_single_season = None
+    strip_season_clause = season_number_of = None
+    filter_results_by_season = None
+    SEASON_RANGE_AVAILABLE = False
+try:
+    from library_seasons import (
+        seasons_from_names, dedupe_results_by_season,
+        split_missing, format_season_list,
+    )
+    LIBRARY_CHECK_AVAILABLE = True
+except ImportError:
+    # library_seasons.py ships with main.py. If it is missing,
+    # the all-seasons download falls back to downloading every
+    # season it finds, instead of crashing.
+    seasons_from_names = dedupe_results_by_season = None
+    split_missing = format_season_list = None
+    LIBRARY_CHECK_AVAILABLE = False
 
 try:
     import livetv_client as livetv
@@ -269,7 +297,7 @@ class _BackgroundDownloadCancelled(Exception):
 _WORK_COMMANDS = (
     'search_shows', 'search_movies', 'search_youtube',
     'download', 'download_shows', 'download_movies',
-    'download_youtube', 'download_first',
+    'download_youtube', 'download_first', 'download_all',
     'download_status', 'cancel_downloads',
     'play_channel', 'play_live_tv', 'play_live_channel',
     'search_live_channels', 'stop_live_tv',
@@ -1623,6 +1651,7 @@ class PlayerFrame(wx.Frame):
                     _busy_now = True
                 if _busy_now and pos and pos > 0:
                     self._last_music_pos_s = pos
+                    self._backup_end_ticks = 0
                 _ended = False
                 _music_ended = getattr(self.player, "music_ended", None)
                 if callable(_music_ended):
@@ -1639,8 +1668,26 @@ class PlayerFrame(wx.Frame):
                             _raw_pos = _music_pos()
                         except Exception:
                             _raw_pos = None
-                    _ended = (_raw_pos == -1 and not _busy_now
-                              and getattr(self, "_last_music_pos_s", 0) > 5)
+                    _backup_end = (_raw_pos == -1 and not _busy_now
+                                   and getattr(self, "_last_music_pos_s", 0) > 5)
+                    if _backup_end:
+                        self._backup_end_ticks = getattr(
+                            self, "_backup_end_ticks", 0) + 1
+                    else:
+                        self._backup_end_ticks = 0
+                    # Bug 3 fix, 2026-12-01: a single tick of the
+                    # backup check used to count as an ending — a
+                    # brief dropout (drive hiccup, decoder stall)
+                    # could skip a file, and if it was the last
+                    # file in the channel, switch the channel in
+                    # the middle of a series. Require three ticks
+                    # in a row (about 300 ms) before the backup
+                    # check counts as an ending. The music_ended()
+                    # signal above stays immediate: it is the
+                    # audio engine saying the track really
+                    # finished, and a quiet passage mid-file never
+                    # posts it.
+                    _ended = self._backup_end_ticks >= 3
                 if _ended:
                     current_file = self.playlist.get_current_file_name()
                     current_folder = self.playlist.get_current_folder_name()
@@ -1656,8 +1703,23 @@ class PlayerFrame(wx.Frame):
                             "File finished"
                         )
                         
-                        self._load_current_file()
-                        self.player.play()
+                        if self._load_current_file():
+                            self.player.play()
+                        else:
+                            # Bug 3 fix, 2026-12-01: the next file
+                            # could not be loaded (drive unplugged,
+                            # file moved). Do NOT play the old file
+                            # again and do NOT jump to the next
+                            # channel — stop here and say so, so
+                            # Ashley knows what happened instead of
+                            # hearing a different channel start.
+                            self.player.is_playing = False
+                            self._backup_end_ticks = 0
+                            msg = (f"I could not play {next_file}, Ashley. "
+                                   "Check if your external drive is connected.")
+                            self.status_label.SetLabel(msg)
+                            self._answer_in_samantha_voice(msg)
+                            return
                         # The new file is playing: forget the old
                         # file's position, so the backup end
                         # check (past 5 seconds in) can never
@@ -1920,6 +1982,32 @@ class PlayerFrame(wx.Frame):
         else:
             dlg.Destroy()
     
+    def _stop_all_listening(self):
+        """Turn every listening mode off: the one-time
+        press-to-talk turn and wake-word mode.
+
+        Bug 4 fix, 2026-12-01: before this there was no way to
+        stop listening by voice at all — only pressing
+        Ctrl+Shift+W again — so once wake-word mode was on it
+        stayed on, hearing the show, until she found the key.
+        Used by "Samantha, stop listening" and by a second
+        Ctrl+Shift+B press. Samantha says so, in her own
+        voice, so Ashley hears that the microphone is off.
+        """
+        self.is_voice_listening = False
+        self._want_continuous = False
+        if getattr(self, "wake_word_mode", False):
+            self.wake_word_mode = False
+            self._wake_chimes_played = False
+        try:
+            if getattr(self, "voice", None) is not None:
+                self.voice.stop_listening()
+        except Exception:
+            pass
+        msg = "I'm not listening any more, Ashley."
+        self.status_label.SetLabel(msg)
+        self._answer_in_samantha_voice(msg)
+
     def _toggle_voice_listening(self):
         """Toggle voice control listening"""
         if not self.voice_available:
@@ -1939,20 +2027,19 @@ class PlayerFrame(wx.Frame):
                 return
         
         if self.is_voice_listening:
-            # Ashley, 2026-11-27: Ctrl+Shift+B "does not seem
-            # to be working". One reason: pressing it a second
-            # time — for example because she heard nothing
-            # after the first press — used to STOP listening,
-            # so the press that was meant as "try again"
-            # switched it off instead. The window is only 20
-            # seconds and ends by itself, so a second press
-            # now just says so, in Samantha's own voice, and
-            # keeps the window running. There is no need for
-            # a stop key: one press, one turn, then it stops
-            # on its own.
-            self._answer_in_samantha_voice(
-                "I'm already listening. Go ahead.",
-                "samantha_im_on_it.wav")
+            # Bug 4 fix, 2026-12-01: a second Ctrl+Shift+B press
+            # now STOPS listening. Ashley said Samantha is
+            # listening at the wrong moments, and before this
+            # there was no key that turned the microphone off
+            # — a second press only said "I'm already listening"
+            # and kept the window running. One press starts one
+            # turn, a second press stops it, and a turn still
+            # ends by itself after 20 seconds. (This reverses
+            # the 2026-11-27 change, which made a second press
+            # a no-op because a press meant as "try again"
+            # switched it off. The off switch is now the point:
+            # she asked for a way to stop listening.)
+            self._stop_all_listening()
             return
         else:
             # Start listening in a separate thread
@@ -2314,26 +2401,21 @@ class PlayerFrame(wx.Frame):
             # doing?" in the greeting, and Ashley answers
             # "I am good". Samantha answers in her own recorded
             # voice — samantha_glad_youre_good.wav, Caitlin —
-            # and NVDA does not repeat it. Then, without Ashley
-            # having to ask, she reads the list of channels
-            # Ashley has, and what comes up next in the TV
-            # guide, so Ashley can tell her which channel she
-            # wants to watch. The list and the guide are read
-            # after the recorded reply finishes (about 6 sec),
-            # in the app's usual speaking voice, because
-            # Samantha's voice is recordings and cannot read
-            # channel names she never recorded — the same
-            # pattern as the TV guide in _speak_tv_guide.
-            # The startup list is read here instead (list and
-            # guide together), so the pending startup list is
-            # cleared and _voice_no_command will not read it
-            # a second time.
+            # and NVDA does not repeat it.
+            # Bug 2 fix, 2026-12-01: this used to read the
+            # whole list of channels and then the TV guide,
+            # without Ashley asking for them, and then open
+            # the microphone so she could pick one. Ashley
+            # said the list is read when she does not want it,
+            # so now it stops here: just the reply, and she
+            # asks for the list herself ("list shows") when
+            # she wants it. No list, no guide, no listening
+            # opened for her.
             self._startup_list_pending = False
             glad_ms = self._play_sound_effect("samantha_glad_youre_good.wav")
             msg = ("That's wonderful! I'm so glad you're doing "
                    "good. What do you want to watch?")
             self.status_label.SetLabel(msg)
-            wx.CallLater(glad_ms + 300, self._speak_channels_and_guide)
             return
         elif command == 'can_you_hear_me':
             # Ashley, 2026-11-26: when she asks "can you hear
@@ -2508,27 +2590,42 @@ class PlayerFrame(wx.Frame):
             self._fastforward()
             return
         elif command == 'search_movies':
-            # Honey, 2026-11-23 evening: "search for Young Sheldon
-            # and that is it" - a voice search downloads the show
-            # right after it searches, so she does not have to say
-            # "download it" again. No name needed in one-time mode.
+            # Bug 5 fix, 2026-12-01: a voice search SEARCHES — it
+            # speaks the results and waits for her to choose.
+            # The old code called _vault_voice_download here, so
+            # "search for Young Sheldon" downloaded the top
+            # result straight away, with no results spoken and
+            # no choice. Now it calls _vault_voice_search, which
+            # speaks the results, and she picks with "download
+            # it", "download all", or by saying the season.
             if query:
-                self._vault_voice_download(query, "movies")
+                self._vault_voice_search(query, "movies")
             else:
                 self._on_vault_search(None, kind="movies")
-            # The downloading clip (or the search results) speaks
-            # for itself — no extra "Command recognized" over it.
+            # The search results speak for themselves — no extra
+            # "Command recognized" over them.
             return
         elif command == 'search_shows':
-            # Honey, 2026-11-23 evening: same as movies above.
+            # Bug 5 fix, 2026-12-01: same as movies above.
             # "search for Young Sheldon" searches AudioVault for
-            # the exact show and downloads it in the background.
+            # the show, speaks the results, and waits for her
+            # choice — it does not download anything yet.
             if query:
-                self._vault_voice_download(query, "shows")
+                self._vault_voice_search(query, "shows")
             else:
                 self._on_vault_search(None, kind="shows")
-            # The downloading clip (or the search results) speaks
-            # for itself — no extra "Command recognized" over it.
+            # The search results speak for themselves — no extra
+            # "Command recognized" over them.
+            return
+        elif command == 'download_all':
+            # "Samantha, download all" — after a voice search
+            # has spoken its results, download all of them.
+            self._vault_voice_download_all()
+            return
+        elif command == 'stop_listening':
+            # "Samantha, stop listening" — turn every listening
+            # mode off (bug 4 fix, 2026-12-01).
+            self._stop_all_listening()
             return
         elif command in ('download_shows', 'download_movies'):
             # "Samantha, download Close Enough" — search AudioVault for the
@@ -2616,6 +2713,53 @@ class PlayerFrame(wx.Frame):
             candidate = str(text).strip().lower()
             said_intent = bool(intent.match(candidate))
             candidate = intent.sub("", candidate)
+            # Bug 5 fix, 2026-12-01: if a voice search just spoke
+            # its results and is waiting for her choice, a bare
+            # name or season here is a DOWNLOAD choice, not a
+            # request to play a channel. "Young Sheldon season
+            # 2", "season 2", or "Young Sheldon" after a search
+            # downloads that result — it must not switch to a
+            # channel instead, and it must not say "Excuse me".
+            if getattr(self, "_search_choice_pending", False):
+                pending = getattr(self, "_last_search_results", None) or []
+                chosen = None
+                if pending and candidate:
+                    if SEASON_RANGE_AVAILABLE:
+                        season_only = parse_single_season(candidate)
+                        if season_only is not None and not strip_season_clause(candidate):
+                            for r in pending:
+                                if season_number_of(r[1] or "") == season_only:
+                                    chosen = r
+                                    break
+                        elif (parse_season_range(candidate) is not None
+                                or season_only is not None):
+                            exact = self._exact_show_results(pending, candidate)
+                            if exact:
+                                chosen = exact[0]
+                    if chosen is None:
+                        for r in pending:
+                            rname = (r[1] or "").lower()
+                            if (candidate == rname
+                                    or rname.startswith(candidate)
+                                    or candidate in rname):
+                                chosen = r
+                                break
+                if chosen is not None:
+                    self._search_choice_pending = False
+                    kind = getattr(self, "_last_search_kind", "shows")
+                    if LIBRARY_CHECK_AVAILABLE and kind == "shows":
+                        missing, already = split_missing(
+                            [chosen], self._library_seasons_for_show(
+                                self._suggest_channel_name(chosen[1])
+                                or chosen[1]))
+                        if not missing:
+                            msg = (f"You already have {chosen[1]}, Ashley. "
+                                   "I did not download it again.")
+                            self.status_label.SetLabel(msg)
+                            self._answer_in_samantha_voice(msg)
+                            return
+                    self._queue_voice_download(chosen, kind)
+                    return
             found = (self._find_local_channel(candidate)
                      if len(candidate) >= 3 else None)
             if (found is None and said_intent
@@ -2660,14 +2804,22 @@ class PlayerFrame(wx.Frame):
     
     def _voice_no_command(self):
         """Handle no command recognized"""
-        # Ashley, 2026-11-26: after the startup greeting she
-        # said nothing yet — do not say "Excuse me". The list
-        # of channels has not been read, so read it now (she
-        # still needs her options), and listen again after it
-        # so she can pick one. _startup_show_list clears the
-        # flag, so this only happens once.
+        # Bug 2 fix, 2026-12-01: after the startup greeting she
+        # said nothing yet — the old code read the whole list
+        # of shows here, without her asking for it, and then
+        # opened the microphone so she could pick one. Ashley
+        # said the list is read when she does not want it, so
+        # now Samantha reads the list ONLY when Ashley asks
+        # ("list shows"). Here she just says once, in her own
+        # voice, how to ask for it — and nothing is read, and
+        # the microphone is not opened. _startup_list_pending
+        # is cleared, so this only happens once.
         if getattr(self, "_startup_list_pending", False):
-            self._startup_show_list()
+            self._startup_list_pending = False
+            msg = ("When you are ready, Ashley, press Ctrl+Shift+B "
+                   "and say list shows.")
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
             return
         # Honey, 2026-11-23 evening: if Samantha cannot hear
         # anything, she says "Excuse me" and asks Honey to
@@ -2712,7 +2864,10 @@ class PlayerFrame(wx.Frame):
             self.wake_word_mode = False
             self._wake_chimes_played = False
             self.voice.stop_listening()
-            msg = "Wake word mode stopped"
+            # Bug 4 fix, 2026-12-01: say plainly, in Samantha's
+            # voice, that the microphone is off now — "Wake word
+            # mode stopped" did not say that.
+            msg = "I'm not listening any more, Ashley."
             # In Samantha's voice, not NVDA speak(): NVDA is
             # quiet in the app, so speak() would be silent.
             self._answer_in_samantha_voice(
@@ -3694,16 +3849,18 @@ class PlayerFrame(wx.Frame):
         wx.CallLater(greeting_ms + 300, self._listen_after_greeting)
 
     def _startup_show_list(self):
-        """Startup step 3: read the shows, then let her pick one.
+        """Startup step 3: read the shows.
 
-        Used when she said nothing after the greeting: the list
-        is read so she still hears her options, and Samantha
-        then listens for the show she wants, so she can just say
-        it (see _start_selection_listening).
+        Bug 2 fix, 2026-12-01: this is NO LONGER called
+        automatically when she says nothing after the greeting
+        (see _voice_no_command) or after "I'm good" (see
+        feeling_good). The list is read only when she asks for
+        it — "list shows" calls _speak_show_list directly. This
+        method is kept so the list can still be read on request
+        at startup, and it never opens the microphone any more.
         """
         self._startup_list_pending = False
         self._speak_and_requiet(self._speak_show_list)
-        self._start_selection_listening()
 
     def _listen_after_greeting(self):
         """After the startup greeting: do NOT start listening.
@@ -3730,28 +3887,19 @@ class PlayerFrame(wx.Frame):
         return
     
     def _start_selection_listening(self, _waited_ms=0):
-        """After the list: open the mic so she can just say it.
+        """After the list: do NOT open the microphone.
 
-        Ashley, 2026-11-28: "before it plays it should let me
-        select the shows I want ... or let me tell it what I
-        want". At this moment nothing is playing yet — she is
-        still choosing — so listening here is safe, which is
-        exactly the one moment the press-to-talk rule
-        (2026-11-27) does not block: the microphone opens
-        before any show sound, the one-time window ends with
-        her command or after 20 seconds of silence, and it
-        never re-arms, so a show playing afterwards is never
-        heard as a command. Waits until Samantha has finished
-        every reading (the list, the guide) — up to two
-        minutes — so the microphone is never open while she
-        is still talking.
+        Bug 2 and bug 4 fix, 2026-12-01: this used to open the
+        microphone by itself after the list (or the list and the
+        guide) had been read, with no button press — so
+        Samantha was listening at moments Ashley had not asked
+        her to, and could hear a show as a command. Now it does
+        nothing on purpose, like _rearm_listening. Samantha
+        listens only after Ashley presses Ctrl+Shift+B (one
+        turn) or Ctrl+Shift+W (wake-word mode). Kept as a
+        method so the old call sites need no other change.
         """
-        if (getattr(self, "_samantha_reading", False)
-                or self._samantha_busy()) and _waited_ms < 120000:
-            wx.CallLater(1000, self._start_selection_listening,
-                         _waited_ms + 1000)
-            return
-        self._start_listening(chimes=False)
+        return
 
     def _ask_channel_to_play(self, prompt_message):
         """Ask which channel to play"""
@@ -3820,16 +3968,20 @@ class PlayerFrame(wx.Frame):
             self.player.is_playing = False
             self.is_switching_channels = False
             self.logger.log_error("All channels empty or drive disconnected")
-            # Every local channel is empty - or the external drive is
-            # not connected - so play Live TV instead. Live TV streams
-            # over the internet, so it plays even without the drive,
-            # and with the drive too, whenever no local show is available.
-            if self._livetv_fallback("No channels with files found"):
-                self.status_label.SetLabel("No channels with files found. Playing live TV instead.")
-                return
-            msg = "No channels with files found. Check if your external drive is connected."
+            # Bug 3 fix, 2026-12-01: every local channel is empty
+            # — or the external drive is not connected. The old
+            # code jumped to Live TV here by itself, which looks
+            # exactly like the channel switching Ashley reported:
+            # a show stops and a live channel starts, with no
+            # warning. During playback, do NOT switch to Live TV
+            # on her behalf. Stop, and say so in Samantha's
+            # voice (speak() is NVDA, and NVDA is quiet in the
+            # app, so speak() would be silent). She can start
+            # Live TV herself when she wants it.
+            msg = ("No channels with files found, Ashley. "
+                   "Check if your external drive is connected.")
             self.status_label.SetLabel(msg)
-            speak(msg)
+            self._answer_in_samantha_voice(msg)
             return
         
         old_channel = self.channels.current_channel
@@ -3856,9 +4008,11 @@ class PlayerFrame(wx.Frame):
             self.player.is_playing = False
             self.is_switching_channels = False
             self.logger.log_playback("FINISHED", "All channels completed")
-            msg = "All channels finished"
+            msg = "All channels finished, Ashley."
             self.status_label.SetLabel(msg)
-            speak(msg)
+            # Samantha's voice, not NVDA speak(): NVDA is quiet
+            # in the app, so speak() would be silent.
+            self._answer_in_samantha_voice(msg)
     
     def _auto_start_playback(self):
         """Start playback after auto-advancing to next channel"""
@@ -4091,29 +4245,40 @@ class PlayerFrame(wx.Frame):
         """Search AudioVault"""
         if not self._vault_ensure_login():
             return
-        
+
         dlg = wx.TextEntryDialog(self, f"Search {kind}:", f"Search AudioVault {kind.capitalize()}")
         if dlg.ShowModal() == wx.ID_OK:
             query = dlg.GetValue().strip()
             dlg.Destroy()
             if query:
+                # Menu/typed search: show the checklist of results
+                # when they come back (see _vault_show_results).
+                self._search_from_voice = False
                 msg = f"Searching for {query}..."
                 self.status_label.SetLabel(msg)
-                speak(msg)
-                
+                # Samantha's voice, not NVDA speak(): NVDA is
+                # quiet in the app, so speak() would be silent.
+                self._answer_in_samantha_voice(msg)
+
                 # Search in background thread
                 thread = threading.Thread(target=self._vault_search_thread, args=(query, kind), daemon=True)
                 thread.start()
         else:
             dlg.Destroy()
-    
+
     def _vault_voice_search(self, query, kind):
         """Search AudioVault directly from voice command with extracted query"""
         if not self._vault_ensure_login():
             return
+        # Voice search: speak the results and wait for her choice
+        # (see _vault_show_results) — do not show the checklist
+        # dialog, which would block her voice answer.
+        self._search_from_voice = True
         msg = f"Searching for {query}..."
         self.status_label.SetLabel(msg)
-        speak(msg)
+        # Samantha's voice, not NVDA speak(): NVDA is quiet in
+        # the app, so speak() would be silent.
+        self._answer_in_samantha_voice(msg)
         thread = threading.Thread(target=self._vault_search_thread, args=(query, kind), daemon=True)
         thread.start()
 
@@ -4136,8 +4301,17 @@ class PlayerFrame(wx.Frame):
 
     def _vault_voice_download_thread(self, query, kind):
         """Background thread for a voice download search"""
+        # Ashley, 2026-12-01: search for the show itself, not the
+        # whole spoken phrase. "Young Sheldon season 2 through 6"
+        # is not a title on AudioVault, so searching for it would
+        # come back empty. The seasons are picked out of the
+        # results in _vault_voice_download_results, using the
+        # full query she said.
+        search_query = query
+        if SEASON_RANGE_AVAILABLE:
+            search_query = strip_season_clause(query) or query
         try:
-            results = av.search(query, kind=kind)
+            results = av.search(search_query, kind=kind)
             wx.CallAfter(self._vault_voice_download_results, results, kind, query)
         except Exception as e:
             wx.CallAfter(self._vault_error, f"Search error: {e}")
@@ -4167,10 +4341,22 @@ class PlayerFrame(wx.Frame):
         if not q:
             return results[0]
         season_wanted = None
-        m = re.search(r"season\s*0*(\d+)", q)
-        if m:
-            season_wanted = int(m.group(1))
-            q = re.sub(r"\s*season\s*0*\d+\s*", " ", q).strip()
+        if SEASON_RANGE_AVAILABLE:
+            # A range ("season 2 through 6") is handled by the
+            # caller, which queues every season in it. Here, only
+            # the first season of the range is needed for scoring,
+            # so the best result is still the first season.
+            season_range = parse_season_range(q)
+            if season_range is not None:
+                season_wanted = season_range[0]
+            else:
+                season_wanted = parse_single_season(q)
+            q = strip_season_clause(q)
+        else:
+            m = re.search(r"season\s*0*(\d+)", q)
+            if m:
+                season_wanted = int(m.group(1))
+                q = re.sub(r"\s*season\s*0*\d+\s*", " ", q).strip()
         best = None
         best_score = -1
         for result in results:
@@ -4187,9 +4373,11 @@ class PlayerFrame(wx.Frame):
                 score += 10
             else:
                 continue
-            sm = re.search(r"season\s*0*(\d+)", name)
-            if sm:
-                season = int(sm.group(1))
+            season = season_number_of(name) if SEASON_RANGE_AVAILABLE else None
+            if season is None:
+                sm = re.search(r"season\s*0*(\d+)", name)
+                season = int(sm.group(1)) if sm else None
+            if season is not None:
                 if season_wanted is not None:
                     score += 50 if season == season_wanted else -20
                 elif season == 1:
@@ -4213,8 +4401,10 @@ class PlayerFrame(wx.Frame):
         "friends" used to come back with 54 results, starting
         with "A Killer Among Friends". If any result's base title
         is exactly the name she said, return only those results
-        - all seasons of that exact show, season 1 first, or
-        only the season she named - and nothing else.
+        - all seasons of that exact show, season 1 first, only
+        the season she named, or only the seasons in the range
+        she named ("season 2 through 6" -> seasons 2, 3, 4, 5
+        and 6, in order) - and nothing else.
         """
         import re
         if not results or not query:
@@ -4226,45 +4416,196 @@ class PlayerFrame(wx.Frame):
         q = q.strip(" .,")
         if not q:
             return None
+        season_range = None
         season_wanted = None
-        m = re.search(r"season\s*0*(\d+)", q)
-        if m:
-            season_wanted = int(m.group(1))
-            q = re.sub(r"\s*season\s*0*\d+\s*", " ", q).strip()
+        if SEASON_RANGE_AVAILABLE:
+            season_range = parse_season_range(q)
+            if season_range is None:
+                season_wanted = parse_single_season(q)
+            q = strip_season_clause(q)
+        else:
+            m = re.search(r"season\s*0*(\d+)", q)
+            if m:
+                season_wanted = int(m.group(1))
+                q = re.sub(r"\s*season\s*0*\d+\s*", " ", q).strip()
         exact = []
         for result in results:
             name = (result[1] or "").lower()
             base = re.split(r"\s+-\s+season|\s+-\s+|\s*\(", name, 1)[0].strip()
             if base != q:
                 continue
-            if season_wanted is not None:
+            season = season_number_of(name) if SEASON_RANGE_AVAILABLE else None
+            if season is None:
                 sm = re.search(r"season\s*0*(\d+)", name)
-                if not sm or int(sm.group(1)) != season_wanted:
+                season = int(sm.group(1)) if sm else None
+            if season_range is not None:
+                if season is None or not (season_range[0] <= season <= season_range[1]):
+                    continue
+            elif season_wanted is not None:
+                if season is None or season != season_wanted:
                     continue
             exact.append(result)
         if not exact:
             return None
         def _season_key(result):
+            if SEASON_RANGE_AVAILABLE:
+                return season_number_of((result[1] or "").lower()) or 0
             sm = re.search(r"season\s*0*(\d+)", (result[1] or "").lower())
             return int(sm.group(1)) if sm else 0
         exact.sort(key=_season_key)
         return exact
 
+    def _library_seasons_for_show(self, show_name):
+        """The seasons of a show Ashley already has, as a set of
+        numbers — checked against her real library, not against
+        the download batch that is running right now.
+
+        Ashley, 2026-12-01 (bug 1): the app should know what
+        seasons she already has and download only the missing
+        ones. The old _vault_already_downloaded only looked
+        inside the folder of the batch being downloaded, so it
+        never knew about seasons she got last week.
+
+        Two places are checked, both by folder and file name:
+        (a) any channel named after the show — channels hold
+        the folders of the seasons she already downloaded;
+        (b) her Downloads folder for shows, under the subfolder
+        named after the show, where voice downloads extract.
+        A name with no season in it adds nothing. Any failure
+        (drive not connected, folder missing) just means no
+        seasons are known, so nothing is skipped — a missing
+        season is never wrongly treated as owned.
+        Returns a set of ints, e.g. {1, 2, 4}.
+        """
+        names = []
+        if not show_name:
+            return set()
+        wanted = str(show_name).strip().lower()
+        if not wanted:
+            return set()
+        # (a) Channels named after the show.
+        try:
+            channels = getattr(self, "channels", None)
+            channel_map = getattr(channels, "channels", None) or {}
+            for channel_name, data in channel_map.items():
+                if str(channel_name).strip().lower() != wanted:
+                    continue
+                for folder in (data or {}).get("folders", []) or []:
+                    for root, dirs, files in os.walk(folder):
+                        names.extend(dirs)
+                        names.extend(f for f in files
+                                     if f.lower().endswith(".mp3"))
+        except Exception:
+            pass
+        # (b) Downloads folder for shows, under the show's subfolder.
+        try:
+            if AV_AVAILABLE and av is not None:
+                shows_dir = av.load_download_dir(kind="shows")
+                sub = av.sanitize_filename(
+                    self._suggest_channel_name(show_name))
+                candidates = []
+                if sub:
+                    candidates.append(os.path.join(shows_dir, sub))
+                # A subfolder named after the show, spelled a
+                # little differently, still counts.
+                if os.path.isdir(shows_dir):
+                    for entry in os.listdir(shows_dir):
+                        if entry.strip().lower() == wanted:
+                            candidates.append(os.path.join(shows_dir, entry))
+                for base in candidates:
+                    if not os.path.isdir(base):
+                        continue
+                    for root, dirs, files in os.walk(base):
+                        names.extend(dirs)
+                        names.extend(f for f in files
+                                     if f.lower().endswith(".mp3"))
+        except Exception:
+            pass
+        if LIBRARY_CHECK_AVAILABLE:
+            return set(seasons_from_names(names))
+        return set()
+
+    def _queue_missing_seasons(self, results, kind, query):
+        """Queue only the seasons of a show Ashley does not
+        already have, and say plainly which she already has.
+
+        results are the exact-show results for the show (all
+        seasons, one season, or a range — already filtered by
+        _exact_show_results). Returns True when something was
+        queued, False when she already has every season in the
+        list. Nothing is queued when everything is already hers.
+        """
+        results = list(results or [])
+        if not results:
+            return False
+        show = self._suggest_channel_name(results[0][1]) or results[0][1]
+        already = []
+        missing = results
+        if LIBRARY_CHECK_AVAILABLE:
+            missing, already = split_missing(
+                results, self._library_seasons_for_show(show))
+        if not missing:
+            total = len(dedupe_results_by_season(results)) \
+                if LIBRARY_CHECK_AVAILABLE else len(results)
+            msg = (f"You already have all {total} seasons of {show}, "
+                   f"Ashley. There is nothing to download.")
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            return False
+        self._queue_voice_downloads(missing, kind, query,
+                                    already_have=already, show_name=show)
+        return True
+
     def _vault_voice_download_results(self, results, kind, query):
-        """Queue the best AudioVault result for a voice download"""
+        """Queue AudioVault results for a voice download.
+
+        Ashley, 2026-12-01 (bug 1): a show with no season named
+        now queues ALL seasons of the exact show, not just
+        season 1 — and only the seasons she does not already
+        have (see _queue_missing_seasons). A season range
+        queues every season in it, and a single named season
+        still queues just that season. If the query is not an
+        exact show at all (a movie, or a show listed under a
+        different name), the best single result is queued, as
+        before.
+        """
         if not results:
             msg = f"I could not find {query} on AudioVault."
             self.status_label.SetLabel(msg)
             self._answer_in_samantha_voice(msg, "samantha_reading_not_ready.wav")
             return
+        if SEASON_RANGE_AVAILABLE:
+            if parse_season_range(query) is not None or parse_single_season(query) is not None:
+                exact = self._exact_show_results(results, query)
+                if exact:
+                    self._queue_missing_seasons(exact, kind, query)
+                    return
+                msg = f"I could not find {query} on AudioVault."
+                self.status_label.SetLabel(msg)
+                self._answer_in_samantha_voice(msg, "samantha_reading_not_ready.wav")
+                return
+            # No season named: all seasons of the exact show,
+            # minus the ones she already has.
+            exact = self._exact_show_results(results, query)
+            if exact:
+                self._queue_missing_seasons(exact, kind, query)
+                return
         self._queue_voice_download(
             self._pick_best_voice_result(results, query), kind)
 
     def _vault_voice_download_first(self):
         """Download the first result from the last voice/menu search.
-        Used by "Samantha, download it" after Honey has heard the results.
+        Used by "Samantha, download it" after Ashley has heard the results.
         If the last search was on YouTube, download that first
-        YouTube result instead of an AudioVault one."""
+        YouTube result instead of an AudioVault one.
+        Bug 5 fix, 2026-12-01: when a voice search has just spoken
+        its results and is waiting for her choice, "download it"
+        means the FIRST result she heard — the exact show first,
+        in season order — not the old best-guess pick, which
+        could be season 1 again. And if she already has that
+        season, Samantha says so instead of downloading it again.
+        A season range in the search still queues the whole range.
+        """
         if getattr(self, "_last_search_source", "audiovault") == "youtube":
             yt_results = getattr(self, "_last_yt_search_results", None) or []
             if yt_results:
@@ -4272,14 +4613,66 @@ class PlayerFrame(wx.Frame):
                 return
         results = getattr(self, "_last_search_results", None) or []
         if not results:
-            msg = "There is no search to download from yet. Search for a show first."
+            msg = "There is no search to download from yet, Ashley. Search for a show first."
             self.status_label.SetLabel(msg)
             self._answer_in_samantha_voice(msg, "samantha_reading_not_ready.wav")
             return
         kind = getattr(self, "_last_search_kind", "shows")
         query = getattr(self, "_last_search_query", "") or ""
-        best = self._pick_best_voice_result(results, query) if query else results[0]
-        self._queue_voice_download(best, kind)
+        self._search_choice_pending = False
+        if SEASON_RANGE_AVAILABLE and query and (
+                parse_season_range(query) is not None
+                or parse_single_season(query) is not None):
+            exact = self._exact_show_results(results, query)
+            if exact:
+                self._queue_missing_seasons(exact, kind, query)
+                return
+        # First result she heard: exact show first, season order.
+        first = results[0]
+        if SEASON_RANGE_AVAILABLE and query:
+            exact = self._exact_show_results(results, query)
+            if exact:
+                first = exact[0]
+        if LIBRARY_CHECK_AVAILABLE and kind == "shows":
+            missing, already = split_missing(
+                [first], self._library_seasons_for_show(
+                    self._suggest_channel_name(first[1]) or first[1]))
+            if not missing:
+                season_text = ""
+                if already:
+                    season_text = f", {format_season_list(already)}"
+                msg = (f"You already have {first[1]}{season_text}, "
+                       f"Ashley. I did not download it again.")
+                self.status_label.SetLabel(msg)
+                self._answer_in_samantha_voice(msg)
+                return
+        self._queue_voice_download(first, kind)
+
+    def _vault_voice_download_all(self):
+        """Download every result from the last voice search.
+
+        Used by "Samantha, download all" after a voice search
+        has spoken its results. Queues all seasons of the exact
+        show she searched for, minus the seasons she already
+        has. If there is no search waiting for a choice, Samantha
+        says so instead of downloading anything.
+        """
+        results = getattr(self, "_last_search_results", None) or []
+        if not getattr(self, "_search_choice_pending", False) or not results:
+            msg = ("There is no search to download from yet, Ashley. "
+                   "Search for a show first, then say download all.")
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            return
+        kind = getattr(self, "_last_search_kind", "shows")
+        query = getattr(self, "_last_search_query", "") or ""
+        self._search_choice_pending = False
+        if SEASON_RANGE_AVAILABLE and query:
+            exact = self._exact_show_results(results, query)
+            if exact:
+                self._queue_missing_seasons(exact, kind, query)
+                return
+        self._queue_missing_seasons(results, kind, query)
 
     # ---- YouTube voice search and download ----
     # Mirrors the AudioVault voice flow above: search by voice, hear
@@ -4417,6 +4810,22 @@ class PlayerFrame(wx.Frame):
         so a channel can be offered from it afterwards, as with a
         single download picked from the results list."""
         av_id, name, link = result
+        # Bug 6 fix, 2026-12-01: never replace a download that is
+        # already running. A second "download Young Sheldon" — heard
+        # twice, or said again while the first is still going — used
+        # to reset download_queue and download_queue_index under
+        # the running thread, so two threads advanced the same
+        # queue. Queue it after the one already running instead.
+        if getattr(self, "_vault_download_active", False):
+            pending = getattr(self, "_voice_download_pending", None)
+            if pending is None:
+                pending = self._voice_download_pending = []
+            pending.append(([result], kind, None, None, None))
+            msg = (f"I'm already downloading something, Ashley. "
+                   f"I'll download {name} after that finishes.")
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            return
         dest = av.load_download_dir(kind=kind)
         subfolder = av.sanitize_filename(self._suggest_channel_name(name))
         if subfolder:
@@ -4424,6 +4833,20 @@ class PlayerFrame(wx.Frame):
             self.download_subfolder = subfolder
         else:
             self.download_subfolder = None
+        # Bug 6 fix, 2026-12-01: the folder is made here, on the
+        # main thread, with no check at all — if the external drive
+        # is not connected, os.makedirs raises here, inside a
+        # wx.CallAfter callback, and the app closes. That is the
+        # crash after a download command: the search works, then
+        # the app dies making the folder. Check the drive first
+        # (it makes the folder and tries a small write), and say
+        # so in Samantha's voice instead of crashing.
+        ok, drive_msg = self._check_destination_writable(dest)
+        if not ok:
+            msg = f"I could not start that download, Ashley. {drive_msg}"
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            return
         os.makedirs(dest, exist_ok=True)
         self.download_queue = [(name, link)]
         self.download_create_channel = False
@@ -4435,6 +4858,104 @@ class PlayerFrame(wx.Frame):
         self._bg_cancel_requested = False
         self._bg_vault_percent = 0
         msg = f"Downloading {name} in the background."
+        self.status_label.SetLabel(msg)
+        self._answer_in_samantha_voice(msg)
+        self._vault_download_next()
+
+    def _queue_voice_downloads(self, results, kind, query=None,
+                               already_have=None, show_name=None):
+        """Queue several AudioVault results for background download,
+        with no pop-up — the season-range version of
+        _queue_voice_download.
+
+        Ashley, 2026-12-01: "download Young Sheldon season 2
+        through 6" queues seasons 2, 3, 4, 5 and 6, in season
+        order, all into one subfolder named after the show, so
+        one channel is made from them when they finish, just
+        as a single voice download makes its channel. The
+        existing download queue already runs through several
+        items one after another (_vault_download_next), so no
+        download loop changes were needed.
+        Samantha says plainly what she queued, Ashley, so
+        Ashley hears how many seasons are coming. When some
+        seasons were skipped because she already has them,
+        already_have lists them and Samantha says so first.
+        """
+        results = list(results or [])
+        if not results:
+            return
+        first_name = results[0][1] if len(results[0]) > 1 else "the show"
+        show = show_name or self._suggest_channel_name(first_name) or first_name
+        count = len(results)
+        # Bug 6 fix, 2026-12-01: never replace a download that is
+        # already running — a second "download Young Sheldon" while
+        # the first is still going used to reset the queue and the
+        # index under the running thread, so two threads advanced
+        # the same queue. Queue it after the one already running
+        # instead (see _vault_download_next, which drains this).
+        if getattr(self, "_vault_download_active", False):
+            pending = getattr(self, "_voice_download_pending", None)
+            if pending is None:
+                pending = self._voice_download_pending = []
+            pending.append((results, kind, query, already_have, show))
+            msg = (f"I'm already downloading something, Ashley. "
+                   f"I'll download {count} seasons of {show} after "
+                   "that finishes.")
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            return
+        dest = av.load_download_dir(kind=kind)
+        subfolder = av.sanitize_filename(self._suggest_channel_name(first_name))
+        if subfolder:
+            dest = os.path.join(dest, subfolder)
+            self.download_subfolder = subfolder
+        else:
+            self.download_subfolder = None
+        # Bug 6 fix, 2026-12-01: the folder is made here, on the
+        # main thread, with no check at all — if the external drive
+        # is not connected, os.makedirs raises here, inside a
+        # wx.CallAfter callback, and the app closes. That is the
+        # crash after a download command: the search works, then
+        # the app dies making the folder. Check the drive first
+        # (it makes the folder and tries a small write), and say
+        # so in Samantha's voice instead of crashing.
+        ok, drive_msg = self._check_destination_writable(dest)
+        if not ok:
+            msg = f"I could not start that download, Ashley. {drive_msg}"
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            return
+        os.makedirs(dest, exist_ok=True)
+        self.download_queue = [(r[1], r[2]) for r in results]
+        self.download_create_channel = False
+        # A voice download makes its channel by itself when it
+        # finishes, with no pop-up question.
+        self._auto_create_channel = True
+        self.download_dest = dest
+        self.download_queue_index = 0
+        self._bg_cancel_requested = False
+        self._bg_vault_percent = 0
+        already_text = ""
+        if already_have:
+            already_text = (f"You already have {format_season_list(already_have)} "
+                            f"of {show}, Ashley. ")
+        if SEASON_RANGE_AVAILABLE and query:
+            season_range = parse_season_range(query)
+            if season_range is not None:
+                msg = (f"{already_text}Downloading {show}, seasons {season_range[0]} "
+                       f"through {season_range[1]}, in the background, "
+                       f"Ashley. That is {count} seasons.")
+            else:
+                season = parse_single_season(query)
+                if season is not None:
+                    msg = (f"{already_text}Downloading {show}, season {season}, in the "
+                           f"background, Ashley.")
+                else:
+                    msg = (f"{already_text}Downloading {count} seasons of {show} in the "
+                           f"background, Ashley.")
+        else:
+            msg = (f"{already_text}Downloading {count} seasons of {show} in the "
+                   f"background, Ashley.")
         self.status_label.SetLabel(msg)
         self._answer_in_samantha_voice(msg)
         self._vault_download_next()
@@ -4460,8 +4981,18 @@ class PlayerFrame(wx.Frame):
         except Exception:
             live_results = []
         self._last_live_search_results = list(live_results)
+        # Ashley, 2026-12-01: search for the show itself when a
+        # season or season range was named, for the same reason
+        # as _vault_voice_download_thread — "Young Sheldon season
+        # 2 through 6" is not a title, so searching for it would
+        # come back empty. The full query is kept in
+        # _last_search_query, so _vault_show_results can still
+        # filter the results down to the seasons she named.
+        search_query = query
+        if SEASON_RANGE_AVAILABLE:
+            search_query = strip_season_clause(query) or query
         try:
-            results = av.search(query, kind=kind)
+            results = av.search(search_query, kind=kind)
             wx.CallAfter(self._vault_show_results, results, kind,
                          live_results)
         except Exception as e:
@@ -4540,6 +5071,9 @@ class PlayerFrame(wx.Frame):
             self.download_queue_index = len(self.download_queue)
         if getattr(self, "_yt_download_queue", None):
             self._yt_download_idx = len(self._yt_download_queue)
+        # Bug 6 fix, 2026-12-01: cancelling cancels the downloads
+        # waiting their turn too, not just the one running now.
+        self._voice_download_pending = []
         msg = "Cancelling downloads. The one already downloading will stop shortly."
         self.status_label.SetLabel(msg)
         self._answer_in_samantha_voice(msg)
@@ -4551,9 +5085,14 @@ class PlayerFrame(wx.Frame):
         self._last_search_kind = kind
         self._last_search_source = "audiovault"
         if not results:
-            msg = "No results found"
+            self._search_choice_pending = False
+            msg = f"I could not find {getattr(self, '_last_search_query', '') or 'that'} on AudioVault, Ashley."
             self.status_label.SetLabel(msg)
-            speak(msg)
+            # Bug 5 fix, 2026-12-01: Samantha's voice, not NVDA
+            # speak() — NVDA is quiet in the app, so the old
+            # speak() here was silent, and she heard nothing
+            # at all when a search found nothing.
+            self._answer_in_samantha_voice(msg, "samantha_reading_not_ready.wav")
             return
 
         # Put the exact show Honey named first, for every show, so
@@ -4567,6 +5106,16 @@ class PlayerFrame(wx.Frame):
             # never comes up when she asked for Friends.
             exact = self._exact_show_results(results, query)
             if exact:
+                # Bug 5 fix, 2026-12-01: one entry per season.
+                # AudioVault lists most seasons twice — regular
+                # and New Description — so "Young Sheldon" comes
+                # back as 13 results for 7 seasons. Speaking (or
+                # listing) all 13 would read season 1 twice,
+                # season 2 twice, and run out of room before
+                # seasons 6 and 7. Keep the first version of
+                # each season, in season order.
+                if LIBRARY_CHECK_AVAILABLE:
+                    exact = dedupe_results_by_season(exact)
                 results = exact
                 self._last_search_results = list(results)
                 exact_only = True
@@ -4577,15 +5126,23 @@ class PlayerFrame(wx.Frame):
                     self._last_search_results = list(results)
 
         items = [f"{name} ({av_id})" for av_id, name, link in results]
-        # Speak the first few names, so Honey can hear them without
-        # navigating the checklist, then say "download it" for the
-        # first one, or pick from the list as before.
-        spoken_names = "; ".join(
-            f"{i + 1}. {name}" for i, (_, name, _) in enumerate(results[:3]))
+        # Speak the names, so Ashley can hear them without
+        # navigating the checklist, then say "download it" for
+        # the first one, or pick from the list as before.
+        # Bug 5 fix, 2026-12-01: the old code only ever spoke
+        # the first 3 names — for a show with 7 seasons that
+        # left most of the results unheard. When the results
+        # are all one exact show, speak all of them (up to 10);
+        # otherwise speak the first 3 and say how many there are.
         if exact_only:
+            spoken_results = results[:10]
+            spoken_names = "; ".join(
+                f"{i + 1}. {name}" for i, (_, name, _) in enumerate(spoken_results))
             msg = (f"Found the actual show you asked for. "
                    f"{spoken_names}.")
         else:
+            spoken_names = "; ".join(
+                f"{i + 1}. {name}" for i, (_, name, _) in enumerate(results[:3]))
             msg = f"Found {len(items)} results. {spoken_names}."
         # Live shows found by the same voice search, spoken first
         # so Honey hears them too. Say "play <name> live" to
@@ -4598,8 +5155,25 @@ class PlayerFrame(wx.Frame):
                 c["name"] for c in live_results[:3])
             msg = (f"Found live too: {live_names}. "
                    f"Say play one of those live to watch it live. " + msg)
+        # Bug 5 fix, 2026-12-01: nothing is downloaded yet — the
+        # search waits for her choice. Tell her how to choose,
+        # in the same spoken message, so she does not have to
+        # guess: "download it" for the first one, "download all"
+        # for all of them, or say the season she wants.
+        self._search_choice_pending = True
+        msg += (" Say download it for the first one, download all "
+                "for all of them, or say the one you want, Ashley.")
         self._answer_in_samantha_voice(msg, "samantha_reading_not_ready.wav")
-        
+
+        if getattr(self, "_search_from_voice", False):
+            # Voice search: do NOT open the checklist dialog. A
+            # modal dialog would block the main thread, so her
+            # spoken answer ("download it", "download all", or
+            # a season name) could not be heard until she had
+            # already dismissed the dialog by hand. She chooses
+            # by voice instead (see _execute_voice_command_now).
+            return
+
         # Custom dialog with CheckListBox for NVDA accessibility
         dlg = wx.Dialog(self, title="AudioVault Results", size=(500, 400))
         panel = wx.Panel(dlg)
@@ -4697,11 +5271,27 @@ class PlayerFrame(wx.Frame):
 
     def _suggest_channel_name(self, name):
         """Derive a clean show name from a season title for use as a channel name.
-        e.g. 'Law and Order - Season 23 (2024)' -> 'Law and Order'."""
+        e.g. 'Law and Order - Season 23 (2024)' -> 'Law and Order'.
+        Bug 6 fix, 2026-12-01: AudioVault lists most seasons twice —
+        a regular version and a "New Description" version, e.g.
+        "Young Sheldon - Season 01 New Description (2017)". The old
+        code only stripped a season suffix at the very end, so that
+        title became a channel called "Young Sheldon - Season 01
+        New Description" instead of "Young Sheldon" — the show was
+        split across two channels, and the library check (which
+        looks for a channel called exactly "Young Sheldon") never
+        found it, so seasons she already had were downloaded again.
+        A trailing "New Description" (or "US New Description") is
+        now stripped first, then the season suffix, so both versions
+        of a season land in the one channel named after the show."""
         import re
         cleaned = name
         # Strip a trailing year in parentheses, e.g. "(2024)"
         cleaned = re.sub(r"\s*\(\d{4}\)\s*$", "", cleaned)
+        # Strip a trailing "New Description" / "US New Description"
+        cleaned = re.sub(
+            r"\s*(?:-\s*)?(?:us\s+)?new\s+description\s*$", "",
+            cleaned, flags=re.IGNORECASE)
         # Strip trailing "- Season N" / "Season N" / "- S01" style suffixes
         cleaned = re.sub(r"\s*[-–]?\s*Season\s*\d+\s*$", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*[-–]?\s*S\d{1,2}\s*$", "", cleaned, flags=re.IGNORECASE)
@@ -4757,6 +5347,9 @@ class PlayerFrame(wx.Frame):
         """
         if self.download_queue_index >= len(self.download_queue):
             total = len(self.download_queue)
+            # Bug 6 fix, 2026-12-01: no download thread is running
+            # any more once the queue is empty.
+            self._vault_download_active = False
             if getattr(self, "_bg_cancel_requested", False):
                 self._bg_cancel_requested = False
                 msg = "Downloads cancelled"
@@ -4767,21 +5360,49 @@ class PlayerFrame(wx.Frame):
             self.status_label.SetLabel(msg)
             speak(msg)
 
-            # If enabled, free local disk space by making the downloaded files
-            # online-only in OneDrive (they stay playable, download on demand).
-            self._maybe_free_up_space(self.download_dest)
+            # Bug 6 fix, 2026-12-01: making the channel and freeing
+            # up space after a download used to run here with no
+            # guard at all — a drive hiccup in either one raised
+            # on the main thread and closed the app, right after
+            # a download had finished. A failure here must never
+            # close the app: the files are already downloaded, so
+            # say so and carry on.
+            try:
+                # If enabled, free local disk space by making the downloaded files
+                # online-only in OneDrive (they stay playable, download on demand).
+                self._maybe_free_up_space(self.download_dest)
 
-            # Voice downloads make their channel by themselves,
-            # with no pop-up question. Anything else still gets
-            # the Yes/No offer, as before.
-            if getattr(self, "_auto_create_channel", False):
-                self._auto_create_channel = False
-                if self.download_subfolder:
-                    self._create_channel_from_download(
-                        self.download_subfolder, self.download_dest,
-                        source="VAULT")
-            elif self.download_subfolder:
-                self._vault_offer_channel_creation()
+                # Voice downloads make their channel by themselves,
+                # with no pop-up question. Anything else still gets
+                # the Yes/No offer, as before.
+                if getattr(self, "_auto_create_channel", False):
+                    self._auto_create_channel = False
+                    if self.download_subfolder:
+                        self._create_channel_from_download(
+                            self.download_subfolder, self.download_dest,
+                            source="VAULT")
+                elif self.download_subfolder:
+                    self._vault_offer_channel_creation()
+            except Exception as e:
+                self.logger.log_error(f"VAULT DOWNLOAD FINISH ERROR: {e}")
+                msg = ("The download finished, Ashley, but I could not "
+                       "make the channel for it. The files are in your "
+                       "Downloads folder.")
+                self.status_label.SetLabel(msg)
+                self._answer_in_samantha_voice(msg)
+
+            # Bug 6 fix, 2026-12-01: a download asked for while
+            # another was running waited in _voice_download_pending
+            # (see _queue_voice_downloads) instead of replacing the
+            # running queue. Start the first waiting batch now.
+            pending = getattr(self, "_voice_download_pending", None) or []
+            if pending:
+                batch = pending.pop(0)
+                self._voice_download_pending = pending
+                batch_results, batch_kind, batch_query, batch_already, batch_show = batch
+                self._queue_voice_downloads(
+                    batch_results, batch_kind, batch_query,
+                    already_have=batch_already, show_name=batch_show)
             return
 
         name, url = self.download_queue[self.download_queue_index]
@@ -4814,6 +5435,10 @@ class PlayerFrame(wx.Frame):
             args=(name, url, self.download_dest),
             daemon=True
         )
+        # Bug 6 fix, 2026-12-01: mark a download as running, so a
+        # second voice download queues after this one instead of
+        # replacing its queue under it (see _queue_voice_downloads).
+        self._vault_download_active = True
         thread.start()
     
     def _vault_download_thread(self, name, download_url, destination, _retry=False):
@@ -4868,7 +5493,14 @@ class PlayerFrame(wx.Frame):
             if self._is_low_disk_error(e) and not _retry:
                 self.logger.log_error("VAULT DOWNLOAD: low disk space — attempting auto free-up-space then retry")
                 wx.CallAfter(self.status_label.SetLabel, "Disk full — freeing up space and retrying...")
-                speak("Disk is full. Freeing up space and trying again.")
+                # Bug 6 fix, 2026-12-01: speak() is an NVDA call,
+                # and this is the background download thread — the
+                # only place in the app that spoke from a worker
+                # thread. Route it to the main thread in Samantha's
+                # voice instead, like every other download message.
+                wx.CallAfter(
+                    self._answer_in_samantha_voice,
+                    "The disk is full, Ashley. I'm freeing up space and trying again.")
                 freed = self._free_up_space_all_onedrive()
                 self.logger.log_playback("CLOUD", f"Auto free-up before retry freed: {freed}")
                 # Retry the same download once
@@ -6016,20 +6648,35 @@ class PlayerFrame(wx.Frame):
             self.status_label.SetLabel(msg)
             speak(msg)
             return False
-        if channel_name in self.channels.channels:
-            existing = self.channels.channels[channel_name].get("folders", [])
-            combined = existing + [f for f in folders if f not in existing]
-            self.channels.switch_channel(channel_name)
-            self.channels.update_current_channel(folders=combined)
-            made = False
-        else:
-            self.channels.create_channel(channel_name)
-            self.channels.update_current_channel(folders=folders)
-            made = True
-        self.playlist = PlaylistManager()
-        self._load_current_channel()
-        self._update_title()
-        self._update_display()
+        # Bug 6 fix, 2026-12-01: everything below walks the drive
+        # and writes the channel file. A drive hiccup here used to
+        # raise on the main thread and close the app, right after
+        # a download had finished. The files are already downloaded,
+        # so a failure here says so and returns False instead of
+        # crashing.
+        try:
+            if channel_name in self.channels.channels:
+                existing = self.channels.channels[channel_name].get("folders", [])
+                combined = existing + [f for f in folders if f not in existing]
+                self.channels.switch_channel(channel_name)
+                self.channels.update_current_channel(folders=combined)
+                made = False
+            else:
+                self.channels.create_channel(channel_name)
+                self.channels.update_current_channel(folders=folders)
+                made = True
+            self.playlist = PlaylistManager()
+            self._load_current_channel()
+            self._update_title()
+            self._update_display()
+        except Exception as e:
+            self.logger.log_error(f"CHANNEL-CREATE ERROR: {channel_name} - {e}")
+            msg = (f"The download finished, Ashley, but I could not make "
+                   f"the {channel_name} channel. The files are in your "
+                   "Downloads folder.")
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            return False
         if made:
             msg = f"Channel {channel_name} created, with {len(folders)} folder{'s' if len(folders) != 1 else ''}."
         else:
@@ -8463,28 +9110,28 @@ class PlayerFrame(wx.Frame):
         else:
             names = ", ".join(channels)
             msg = (f"Here are the shows you have: {names}. "
-                   "Tell me which one you want to watch.")
+                   "Press Ctrl+Shift+B and tell me which one you want to watch.")
         self.status_label.SetLabel(msg)
         self._say_in_samantha_voice(msg)
 
     def _speak_channels_and_guide(self):
-        """After "I'm good": shows list, then what's next.
+        """Shows list, then what's next.
 
+        Bug 2 fix, 2026-12-01: this is NO LONGER called
+        automatically after "I'm good" (see feeling_good). The
+        list and the guide are read only when she asks for them
+        — "list shows" for the list, Ctrl+Shift+G for the guide.
         Both readings go through Samantha's voice (see
         _say_in_samantha_voice), and NVDA quiet is never
         turned off for a reading — NVDA never reads the list.
         The guide waits until the list reading has actually
         finished (see _speak_tv_guide_when_free): the old code
         started the list and the guide in the same breath, so
-        the guide intro talked over the list.
+        the guide intro talked over the list. It no longer
+        opens the microphone afterwards.
         """
         self._speak_show_list()
         wx.CallLater(500, self._speak_tv_guide_when_free)
-        # Ashley, 2026-11-28: once the list and the guide have
-        # been read, she picks the show she wants by saying it
-        # (see _start_selection_listening) — it waits for both
-        # readings to finish before the microphone opens.
-        wx.CallLater(500, self._start_selection_listening)
 
     def _speak_tv_guide_when_free(self, _waited_ms=0):
         """Read the TV guide once Samantha has finished the list.

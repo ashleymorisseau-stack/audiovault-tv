@@ -6,7 +6,7 @@
 1. Press **Ctrl+Shift+B** to start listening
 2. Speak your command clearly within 20 seconds. It keeps listening through a short pause, so you do not have to rush.
 3. You do not have to say "Samantha" in this mode. Just say the command, for example "search for Young Sheldon".
-4. A voice search also downloads the show. Say "search for Young Sheldon" and that is it — it searches AudioVault for the exact show and downloads it in the background, so you do not have to say "download it" afterwards. Saying "download Young Sheldon" does the same thing.
+4. A voice search searches and tells you what it found — it does NOT download anything yet. Say "search for Young Sheldon" and Samantha reads the results she found, then waits for you to choose: say "download it" for the first one, "download all" for all of them, or say the season you want, for example "season 2". Saying "download Young Sheldon" downloads it straight away, without asking — a whole show downloads all its seasons, except the ones you already have.
 5. Samantha says "I'm listening" when she starts listening.
 6. If she cannot hear you, or does not understand what you said, she says "Excuse me, I didn't hear you. Could you say that again?"
 7. Press **Ctrl+Shift+B** again to stop listening early
@@ -50,15 +50,15 @@ Samantha now speaks in her own recorded voice, not just NVDA. Her voice is frien
 
 Samantha only listens when you press a button. She never listens in the background while a show is playing, and she never starts listening by herself — not after the greeting, and not after she answers a command. That was the bug: she was listening all the time, heard the show itself as commands ("playing", "stopped", "playback"), and paused the show in the middle of it. Now the show keeps playing unless you ask her to change it.
 
-- **Ctrl+Shift+B — press once to talk.** Press it, Samantha says "I'm listening" in her own voice (after the high chime, then the low chime), then she listens for one command for 20 seconds, understands it, answers, and stops listening. You do NOT say her name first — just press B and speak. If you press B again while she is already listening, she says "I'm already listening. Go ahead." instead of switching herself off. B works even when the cursor is in the text box.
-- **Ctrl+Shift+W — always listen, wake-word mode.** Press it once and it stays on. Samantha says "I'm listening. Say my name, then your command." Then you say her name — Samantha, Sam, Sammy, Guide, or Metro — followed by your command, for example "Samantha, list shows" or "Sam, play Classic Doctor Who". When she hears her name she answers "Yes?" in her own voice, then listens for the command (15 seconds after the name, or in the same breath). She stays in this mode, so you can say her name again for the next command. Press Ctrl+Shift+W again to turn it off.
+- **Ctrl+Shift+B — press once to talk.** Press it, Samantha says "I'm listening" in her own voice (after the high chime, then the low chime), then she listens for one command for 20 seconds, understands it, answers, and stops listening. You do NOT say her name first — just press B and speak. If you press B again while she is already listening, she stops listening and says "I'm not listening any more, Ashley." B works even when the cursor is in the text box. You can also say "Samantha, stop listening" at any time to turn all listening off.
+- **Ctrl+Shift+W — always listen, wake-word mode.** Press it once and it stays on. Samantha says "I'm listening. Say my name, then your command." Then you say her name — Samantha, Sam, Sammy, Guide, or Metro — followed by your command, for example "Samantha, list shows" or "Sam, play Classic Doctor Who". When she hears her name she answers "Yes?" in her own voice, then listens for the command (15 seconds after the name, or in the same breath). She stays in this mode, so you can say her name again for the next command. Press Ctrl+Shift+W again to turn it off, or say "Samantha, stop listening" — either way she says "I'm not listening any more, Ashley."
 - If you say nothing, she stops quietly instead of repeating "Excuse me". If she hears words but cannot understand them, she says what she did hear and gives one example: "Excuse me, I didn't understand list me shows. I heard list me shows. Try saying, list shows, or play Doctor Who."
 
 She understands the same command said several ways, and she fixes the words Vosk often hears wrong: "list shows", "list my shows", "list me shows", "what shows do I have", "what do I have to watch", "show me what shows I have", "play Doctor Who", "play Classic Doctor Who", "watch Classic Doctor Who" — and "please" or "thank you" at the end never breaks it. She already has Classic Doctor Who, so "play Classic Doctor Who" just plays it — she does not search or download it again.
 
 ## Playing a Whole Series — No Quiet Moments (2026-11-27)
 
-A show plays all the way through. When one file really finishes, the next file in the same channel plays; when the whole channel (the whole series) is finished, the next channel plays, and so on, so you can sleep with it on and it keeps going. It never moves on because the sound went quiet for a moment — there is no quiet-moment check at all, not one moment and not three. It only moves on when pygame itself says the track finished (its own music-end signal), or, as a backup, when pygame says the music is not playing at all and you were well into the file. A quiet passage in the middle of an episode, or a brief hiccup, never stops it or jumps it ahead.
+A show plays all the way through. When one file really finishes, the next file in the same channel plays; when the whole channel (the whole series) is finished, the next channel plays, and so on, so you can sleep with it on and it keeps going. It never moves on because the sound went quiet for a moment — there is no quiet-moment check at all, not one moment and not three. It only moves on when pygame itself says the track finished (its own music-end signal), or, as a backup, when pygame says the music is not playing at all and you were well into the file, three times in a row (about a third of a second) — so one brief hiccup can never skip a file or switch the channel in the middle of a series. A quiet passage in the middle of an episode, or a brief hiccup, never stops it or jumps it ahead. If a channel finishes and there are no channels with files at all — for example the external drive is not connected — it stops and tells you to check the drive, instead of switching to live TV by itself.
 
 ## Wake Words — Samantha, Sam, Sammy, Guide, Metro
 
@@ -79,7 +79,7 @@ The channel names, and the show names in the guide, change as you add channels, 
 
 ## List of Shows — "What Are My Options?"
 
-Ask Samantha, by voice, "What are my options?" or "tell me the list of shows I have", and she reads out all the shows you have — one name per channel, in the order they are sorted — so you can choose the show you want. A channel is a show: your library is named after episodes ("01 Ruby Reborn.mp3"), so the list comes from your channel names, the same names she reads for "list channels". After the list she says "I'm listening" and waits — you just say the show you want, for example "Doctor Who" or "I want Two and a Half Men" — no "play" needed, and she takes you there. The names change as you add channels, so they are read in Samantha's reading voice, the same pattern as the TV guide.
+Ask Samantha, by voice, "What are my options?" or "tell me the list of shows I have", and she reads out all the shows you have — one name per channel, in the order they are sorted — so you can choose the show you want. A channel is a show: your library is named after episodes ("01 Ruby Reborn.mp3"), so the list comes from your channel names, the same names she reads for "list channels". After the list she tells you to press Ctrl+Shift+B and say the show you want, for example "Doctor Who" or "I want Two and a Half Men" — no "play" needed. She does NOT open the microphone by herself after the list: you press B when you are ready to answer. The names change as you add channels, so they are read in Samantha's reading voice, the same pattern as the TV guide.
 
 After the list, three things all work the same way:
 
@@ -133,7 +133,7 @@ There is no Command Prompt step for any of this any more. No NVDA or Microsoft v
 
 ## "I'm Good" — Answer Her After You Press B (or in Wake-Word Mode)
 
-When Samantha greets you at startup and asks how you are doing, she does NOT start listening by herself — she waits for you to press a button (see "How to Talk to Samantha" above), because listening by itself was hearing the show and cutting it off. So to answer her: press **Ctrl+Shift+B** and say "I'm good", or press **Ctrl+Shift+W** and say "Samantha, I'm good". After her recorded reply ("That's wonderful! I'm so glad you're doing good."), she reads your shows and what's coming up next. That list and guide are read in Samantha's own reading voice, never NVDA — NVDA stays quiet for all of it. Then, once every reading has finished, she says "I'm listening" and opens the microphone for one turn: you just say the show you want ("Doctor Who") and it plays. Nothing is playing at that moment — you are still choosing — which is why listening here is safe, and the turn ends with your command or after 20 seconds of silence and never re-arms, so a show playing afterwards is never heard as a command. If you said nothing, she says "Excuse me, I didn't hear you" once; press B again any time.
+When Samantha greets you at startup and asks how you are doing, she does NOT start listening by herself — she waits for you to press a button (see "How to Talk to Samantha" above), because listening by itself was hearing the show and cutting it off. So to answer her: press **Ctrl+Shift+B** and say "I'm good", or press **Ctrl+Shift+W** and say "Samantha, I'm good". After her recorded reply ("That's wonderful! I'm so glad you're doing good."), she stops there — she does NOT read your list of shows, and she does NOT read the TV guide, and she does NOT open the microphone, because the list was being read when you did not want it. When you want the list, press **Ctrl+Shift+B** and say "list shows". If you said nothing after the greeting, she says once, "When you are ready, Ashley, press Ctrl+Shift+B and say list shows" — and nothing is read, and the microphone is not opened.
 
 ## Startup — What Samantha Says When the App Opens
 
@@ -362,17 +362,21 @@ You can also do this from the menu: Channels, then "Delete Channel and Downloads
 | Say This | Action |
 |----------|--------|
 | "search for Friends the sitcom new description" | Search AudioVault.net for Friends, and show only the actual Friends sitcom, Season 1, US New Description — not every title containing the word, like "A Killer Among Friends" |
-| "search for a TV show Close Enough" | Search AudioVault.net for that TV show, and speak the first few results |
-| "download Friends" | Search AudioVault and download the exact Friends show, Season 1 New Description, in the background — this exact-match pick works for every show you mention, not just Friends |
+| "search for a TV show Close Enough" | Search AudioVault.net for that TV show, speak the results, and wait for you to choose — nothing is downloaded until you say so |
+| "download Friends" | Search AudioVault and download ALL seasons of the exact Friends show in the background, except the seasons you already have — Samantha tells you which seasons you already have and which ones she is downloading |
+| "download Young Sheldon" | Search AudioVault and download ALL 7 seasons of Young Sheldon in the background, except the seasons you already have |
+| "download Young Sheldon season 2 through 6" | Download seasons 2, 3, 4, 5 and 6 of Young Sheldon in the background, except the ones you already have |
 | "find a TV show Chicago Party Aunt" | Search AudioVault.net for that TV show |
 | "search for a movie Ghostbusters" | Search AudioVault.net for that movie |
 | "search audiovault for Close Enough" | Search AudioVault.net for that show |
-| "download Close Enough" | Search AudioVault.net and download the top result in the background, with no list to pick from |
+| "download Close Enough" | Search AudioVault.net and download ALL seasons of the show in the background, except the ones you already have |
 | "download a TV show Close Enough season 2" | Download the top result for that show and season |
 | "search and download Close Enough" | Search AudioVault.net and download the top result |
 | "download it" | After a search, download the first result from that search |
+| "download all" | After a search, download all the results from that search |
 | "download status" | Hear what is downloading in the background |
 | "cancel downloads" | Stop any downloads running in the background |
+| "stop listening" | Turn all listening off — Samantha says "I'm not listening any more, Ashley" |
 
 ### Search and Download on YouTube
 | Say This | Action |

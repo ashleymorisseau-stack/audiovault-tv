@@ -667,6 +667,24 @@ class VoiceControl:
         if delete_dl is not None:
             return delete_dl
 
+        # --- Stop listening: bug 4 fix, 2026-12-01. "Samantha,
+        # stop listening" turns every listening mode off. Checked
+        # before play/pause below, so the word "stop" in it does
+        # not fire play/pause instead.
+        if re.search(r"\bstop listening\b", text) or re.search(
+                r"\bturn off listening\b", text):
+            return 'stop_listening'
+        # --- Download all: bug 5 fix, 2026-12-01. "download all"
+        # (or "download them all") after a voice search means
+        # download every result she just heard. Only the bare
+        # phrase, checked before the generic download handlers
+        # below — "download all seasons of Young Sheldon" names
+        # a show and is a fresh download command, not this.
+        if re.search(
+                r"^download (?:them )?all(?: of them)?\s*(?:please)?$",
+                text.strip()):
+            return 'download_all'
+
         # Download status / cancel: check before the generic "download".
         if 'download status' in text or 'downloads status' in text or 'what is downloading' in text:
             return 'download_status'
