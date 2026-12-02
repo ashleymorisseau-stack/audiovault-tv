@@ -417,6 +417,12 @@ class PlayerFrame(wx.Frame):
         # UI is built, so the button starts with the right
         # label and the greeting knows whether to speak.
         self._samantha_off = self._samantha_off_saved()
+        # "Stay on this channel" toggle, Ashley 2026-12-02:
+        # when on, the app never switches channels by itself
+        # (see _stay_on_channel_is_on). Read from config.ini
+        # now, before the UI is built, so the button and menu
+        # start with the right label.
+        self._stay_on_channel = self._stay_on_channel_saved()
         # Generation of the reading currently being spoken.
         # _stop_reading_list bumps it, and a TTS thread from
         # an older generation must not play its file after
@@ -599,6 +605,9 @@ class PlayerFrame(wx.Frame):
                     "Samantha is off. Manual mode.")
             except Exception:
                 pass
+        # Sync the stay-on-channel button and menu to the
+        # saved choice, so a saved "on" shows as on at open.
+        self._update_stay_button()
         self._bind_hotkeys()
         
         t3 = time.time()
@@ -753,6 +762,13 @@ class PlayerFrame(wx.Frame):
         season_item = controls_menu.Append(wx.ID_ANY, "Switch to a Season\tCtrl+Shift+E", "Switch to a season of the show that is playing; only seasons you have are listed")
         self.Bind(wx.EVT_MENU, self._on_switch_season, season_item)
         self._season_menu_item = season_item
+        # "Stay on this channel", Ashley 2026-12-02: a menu
+        # way to do exactly what the button of that name does.
+        # The label is flipped by _update_stay_button to say
+        # whether it is on or off, so NVDA reads the state.
+        stay_item = controls_menu.Append(wx.ID_ANY, "Stay on This Channel: Off\tCtrl+Shift+C", "Stay on this channel: do not switch channels on your own when a show ends or a file cannot be played; press again to let channels change as before")
+        self.Bind(wx.EVT_MENU, self._toggle_stay_on_channel, stay_item)
+        self._stay_menu_item = stay_item
         tv_guide_item = controls_menu.Append(wx.ID_ANY, "What's Coming Up Next\tCtrl+Shift+G", "Hear the TV guide: what is playing now and what comes up next")
         self.Bind(wx.EVT_MENU, self._on_tv_guide, tv_guide_item)
         controls_menu.AppendSeparator()
@@ -940,6 +956,20 @@ class PlayerFrame(wx.Frame):
             "are listed.")
         self.season_button.Bind(wx.EVT_BUTTON, self._on_switch_season)
         sizer.Add(self.season_button, 0, wx.ALL, 10)
+        # "Stay on this channel", Ashley 2026-12-02: "Or can
+        # we at least add a toggle?" A real wxPython button,
+        # next to the other three, so NVDA reads its label —
+        # and the label says whether it is on or off (see
+        # _update_stay_button). Same action as the Controls
+        # menu item and Ctrl+Shift+C.
+        self.stay_button = wx.Button(
+            panel, label="Stay on this channel: off")
+        self.stay_button.SetToolTip(
+            "Stay on this channel. Shortcut Ctrl+Shift+C. "
+            "When on, the app does not switch channels by "
+            "itself. Press again to turn it off.")
+        self.stay_button.Bind(wx.EVT_BUTTON, self._toggle_stay_on_channel)
+        sizer.Add(self.stay_button, 0, wx.ALL, 10)
 
         # Type to Samantha: a text box, so Ashley can type a
         # command when Samantha cannot hear her (Ashley,
@@ -999,6 +1029,13 @@ class PlayerFrame(wx.Frame):
         # Same early handling, works while typing too.
         if ctrl and shift and keycode == ord('E'):
             self._on_switch_season()
+            return
+        # "Stay on this channel", Ashley 2026-12-02:
+        # Ctrl+Shift+C (Channel) is free — A, B, E, Q, S,
+        # W, Z and the rest are taken. Same early handling,
+        # works while typing in the command box too.
+        if ctrl and shift and keycode == ord('C'):
+            self._toggle_stay_on_channel()
             return
         if ctrl and shift and keycode == ord('W'):
             self._toggle_wake_word_mode()
@@ -2201,6 +2238,21 @@ class PlayerFrame(wx.Frame):
                         self._save_current_channel_state()
                     else:
                         # No more files in current channel
+                        # "Stay on this channel", 2026-12-02: the
+                        # channel finished, but she asked the app
+                        # not to switch channels by itself. Stop
+                        # here and stay put — do not schedule the
+                        # auto-advance, do not peek at the next
+                        # channel, and do not say "coming up next".
+                        if self._stay_on_channel_is_on():
+                            self.player.is_playing = False
+                            self.is_switching_channels = False
+                            self._save_current_channel_state()
+                            msg = ("Channel finished, Ashley. "
+                                   "Staying on this channel.")
+                            self.status_label.SetLabel(msg)
+                            self._answer_in_samantha_voice(msg)
+                            return
                         # Prevent multiple simultaneous channel switches
                         if self.is_switching_channels:
                             return
@@ -3679,6 +3731,109 @@ class PlayerFrame(wx.Frame):
         except Exception:
             pass
 
+
+    # ---- "Stay on this channel" toggle (Ashley, 2026-12-02) ----
+    def _stay_on_channel_saved(self):
+        """True when config.ini says stay-on-channel is on.
+
+        Same pattern as _samantha_off_saved: [settings]
+        stay_on_channel = true/false in config.ini, next to
+        main.py on her PC. config.ini is never pushed to
+        GitHub, so her choice stays hers. Missing file or
+        missing key means off, as before — the app behaves
+        exactly as it does now, whole series then next
+        channel, until she switches the toggle on.
+        """
+        import configparser
+        config = configparser.ConfigParser()
+        config_path = Path(__file__).parent / "config.ini"
+        try:
+            config.read(config_path)
+            return config.getboolean("settings", "stay_on_channel",
+                                     fallback=False)
+        except Exception:
+            return False
+
+    def _save_stay_on_channel(self, on):
+        """Save the stay-on-channel choice to config.ini."""
+        import configparser
+        config_path = Path(__file__).parent / "config.ini"
+        config = configparser.ConfigParser()
+        config.read(config_path)
+        if "settings" not in config:
+            config["settings"] = {}
+        config["settings"]["stay_on_channel"] = str(bool(on))
+        try:
+            with open(config_path, "w") as f:
+                config.write(f)
+            return True
+        except Exception:
+            return False
+
+    def _stay_on_channel_is_on(self):
+        """True while "Stay on this channel" is switched on."""
+        return bool(getattr(self, "_stay_on_channel", False))
+
+    def _update_stay_button(self):
+        """Sync the stay button and menu label to the state.
+
+        On: "Stay on this channel: on" — the same button
+        switches it back off. Off: "...: off". The shortcut
+        is in the menu label both ways, so NVDA reads it.
+        Safe to call before the UI exists (getattr guards).
+        """
+        on = self._stay_on_channel_is_on()
+        label = ("Stay on this channel: on" if on
+                 else "Stay on this channel: off")
+        try:
+            if getattr(self, "stay_button", None) is not None:
+                self.stay_button.SetLabel(label)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_stay_menu_item", None) is not None:
+                self._stay_menu_item.SetItemLabel(
+                    "Stay on This Channel: On\tCtrl+Shift+C" if on
+                    else "Stay on This Channel: Off\tCtrl+Shift+C")
+        except Exception:
+            pass
+
+    def _toggle_stay_on_channel(self, event=None):
+        """Switch "Stay on this channel" on, or back off again.
+
+        Ashley, 2026-12-02: "Or can we at least add a
+        toggle?" — for the app switching channels on its
+        own mid-show. On means: when a channel finishes,
+        when a file cannot be played, or when there is
+        nothing local to play, the app stays put on this
+        channel and says so, instead of switching to the
+        next channel or to Live TV by itself (see the
+        gates in _on_timer, _auto_advance_to_next_channel,
+        _auto_start_playback and _livetv_fallback). It does
+        NOT stop the whole series playing in order inside
+        this channel, and it does NOT stop Ashley changing
+        channels herself — Ctrl+Tab, the Channels menu,
+        voice "play X", and Live TV by choice all still
+        work. Off means the app behaves as it does now.
+        The choice is saved to config.ini, so it stays on
+        next time the app opens until she switches it off.
+        """
+        on = not self._stay_on_channel_is_on()
+        self._stay_on_channel = on
+        self._save_stay_on_channel(on)
+        self._update_stay_button()
+        if on:
+            msg = ("Staying on this channel, Ashley. I will not "
+                   "switch channels on my own.")
+        else:
+            msg = ("Stay on this channel is off, Ashley. "
+                   "Channels will change as before.")
+        try:
+            self.status_label.SetLabel(msg)
+        except Exception:
+            pass
+        self._answer_in_samantha_voice(msg)
+
     def _stop_samantha_voice_now(self):
         """Cut off anything Samantha is saying, right now.
 
@@ -4779,6 +4934,20 @@ class PlayerFrame(wx.Frame):
             self.is_switching_channels = False
             return
 
+        # "Stay on this channel": a switch was already
+        # scheduled when the channel finished, and she
+        # switched the toggle on in those 500 ms — or the
+        # toggle was on all along and this was called from
+        # _auto_start_playback. Either way, do not switch.
+        if self._stay_on_channel_is_on():
+            self.is_switching_channels = False
+            self._advance_attempts = 0
+            msg = ("Staying on this channel, Ashley. I will not "
+                   "switch channels on my own.")
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            return
+
         # Track how many empty channels we've skipped to avoid infinite loop
         if not hasattr(self, '_advance_attempts'):
             self._advance_attempts = 0
@@ -4849,6 +5018,15 @@ class PlayerFrame(wx.Frame):
             self._advance_attempts += 1
             msg = f"Channel {self.channels.current_channel} is empty, trying next..."
             self.status_label.SetLabel(msg)
+            # "Stay on this channel": an empty channel after an
+            # auto-advance must not hop to the next one.
+            if self._stay_on_channel_is_on():
+                self.is_switching_channels = False
+                msg = (f"Channel {self.channels.current_channel} is "
+                       "empty, Ashley. Staying on this channel.")
+                self.status_label.SetLabel(msg)
+                self._answer_in_samantha_voice(msg)
+                return
             # 2026-11-29: quiet — playback is still going.
             self.is_switching_channels = False
             # Try next channel
@@ -10249,6 +10427,26 @@ class PlayerFrame(wx.Frame):
         if getattr(self, "livetv_process", None):
             return True
         if getattr(self, "_livetv_fallback_in_progress", False):
+            return True
+        # "Stay on this channel": do not start Live TV on her
+        # behalf when there is nothing local to play. Stay put
+        # and say so, so a missing drive never looks like the
+        # app switching channels by itself. Returns True, like
+        # a fallback already in progress, so the callers
+        # (_start_playback, _toggle_play_pause, and the
+        # "which channel" prompt) all stop here instead of
+        # overwriting the message. Choosing Live TV herself
+        # (menu, voice "play" a live channel) goes through
+        # _livetv_play directly, not this fallback, and still
+        # works.
+        if self._stay_on_channel_is_on():
+            msg = ("No shows are available, Ashley. Staying on "
+                   "this channel.")
+            self.status_label.SetLabel(msg)
+            self._answer_in_samantha_voice(msg)
+            self.logger.log_playback(
+                "LIVETV-FALLBACK",
+                f"{reason} — stayed put (stay-on-channel on)")
             return True
         self._livetv_fallback_in_progress = True
         msg = "No shows are available. Playing live TV instead. Live TV does not need your external drive."

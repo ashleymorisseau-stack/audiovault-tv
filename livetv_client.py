@@ -308,6 +308,16 @@ BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * BITS   # 192,000 bytes = 1s of audio
 CHUNK_SECONDS = 1            # one buffer chunk = 1 second of audio
 BUFFER_TARGET_SECONDS = 20   # how much audio to keep on hand; hiccups under
                              # this many seconds never reach the speaker
+PREROLL_SECONDS = 5        # how much audio must be buffered BEFORE the
+                           # speaker starts. The old code started the
+                           # sounddevice stream the moment ffmpeg was
+                           # spawned, with an empty queue, so the first
+                           # seconds of a channel — and any slow start —
+                           # played as silence / stutter even though the
+                           # 20s buffer existed. It was a cap, not a
+                           # pre-roll: nothing ever waited for it to fill.
+PREROLL_TIMEOUT_SECONDS = 10  # longest to wait for the pre-roll, then
+                              # start anyway with whatever is queued
 DEAD_NETWORK_SECONDS = 15    # no data at all for this long -> restart download
 QUEUE_MAX_CHUNKS = BUFFER_TARGET_SECONDS * 2       # hard cap (7.7 MB max)
 
@@ -410,6 +420,23 @@ class LiveStreamPlayer:
     # ---------------- output ----------------
 
     def _output_loop(self):
+        # Wait for the pre-roll before the speaker starts, so a
+        # channel never opens with silence while ffmpeg is still
+        # connecting. The reader thread keeps filling the queue
+        # while we wait; a slow start delays the audio a little
+        # instead of stuttering it.
+        deadline = time.monotonic() + PREROLL_TIMEOUT_SECONDS
+        while self._running and not self._feed_disabled:
+            queued_seconds = self._queue.qsize() * CHUNK_SECONDS
+            if queued_seconds >= PREROLL_SECONDS:
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        if not self._running:
+            return
+        self._log_line(f"pre-roll: {self._queue.qsize() * CHUNK_SECONDS}s "
+                       "buffered before audio started")
         try:
             self._start_sounddevice()
             self._log_line("audio output started (sounddevice)")
@@ -426,6 +453,8 @@ class LiveStreamPlayer:
             samplerate=SAMPLE_RATE,
             channels=CHANNELS,
             dtype="int16",
+            blocksize=4096,
+            latency="high",
             callback=self._sd_callback,
         )
         self._sd_stream.start()
@@ -628,8 +657,15 @@ class LiveStreamPlayer:
             if self._proc is None:
                 continue
             idle = time.time() - self._last_data_at
-            if idle >= DEAD_NETWORK_SECONDS:
-                self._log_line(f"no audio data for {idle:.0f}s; restarting "
+            # Only restart a dead download when the buffer is
+            # nearly empty too: if several seconds are still
+            # queued, the show keeps playing while the network
+            # catches up, and killing ffmpeg would throw away a
+            # stream that was only slow, not dead.
+            queued_seconds = self._queue.qsize() * CHUNK_SECONDS
+            if idle >= DEAD_NETWORK_SECONDS and queued_seconds < 2:
+                self._log_line(f"no audio data for {idle:.0f}s and only "
+                               f"{queued_seconds}s buffered; restarting "
                                "download")
                 self._kill_ffmpeg()  # reader sees EOF and respawns
 

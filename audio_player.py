@@ -17,13 +17,52 @@ version, so main.py's auto-advance logic keeps working:
   milliseconds since the last play(), or -1 when nothing plays.
 - Files are streamed in blocks, never decoded whole into
   memory, so an hour-long episode costs no RAM.
+
+WHY THE PRODUCER THREAD EXISTS (2026-12-02, Ashley's buffering
+complaint — Young Sheldon and every other local show stuttered):
+the old callback read straight from the file on the sounddevice
+audio thread, with sounddevice's small default block (about
+12-23 ms of audio per callback). Any disk stall longer than
+that — an external USB drive waking up, a slow seek, Windows
+checking the file — left the callback with nothing to play, so
+the show went silent for a moment. That is what Ashley heard
+as buffering, even though the files are already downloaded.
+Now a producer thread reads ahead from the disk into a queue
+of decoded blocks, and playback only starts once about 2
+seconds are already in the queue. The audio callback never
+touches the disk at all: it only pulls from the queue. A disk
+stall shorter than the queued audio is silent, and the
+producer catches up while the show keeps playing. The output
+block is also larger now (4096 frames, about 93 ms at 44.1 kHz)
+with high latency, so one late callback cannot starve the
+speaker either. A short queue (not end of file) never reports
+the track as finished — it only plays silence until the
+producer refills it.
 """
 
 import os
+import queue
 import threading
+import time
 
 import sounddevice as sd
 import soundfile as sf
+
+# How much decoded audio one producer read / one output block is.
+_BLOCK_FRAMES = 4096
+# How much audio must already be queued before a show starts
+# playing (or before it resumes after pause / seek). Two
+# seconds covers a drive waking up; a whole file is never
+# waited for, so a show still starts promptly.
+_PREROLL_SECONDS = 2.0
+# Longest we wait for the pre-roll before starting anyway with
+# whatever is queued (a very slow drive should delay the start
+# a little, not hang the app).
+_PREROLL_TIMEOUT_SECONDS = 5.0
+# Hard cap on queued audio: about 8 seconds. The producer
+# stops reading when the queue is full, so memory stays small
+# and a pause does not leave a huge backlog.
+_QUEUE_MAX_SECONDS = 8.0
 
 
 class AudioPlayer:
@@ -40,6 +79,126 @@ class AudioPlayer:
         self._frames_done = 0
         self._music_end_seen = False
         self._lock = threading.Lock()
+        # Read-ahead queue: the producer fills it, the audio
+        # callback drains it. Items are decoded blocks; None
+        # means end of file (only the producer ever puts it in).
+        self._queue = queue.Queue()
+        self._producer_thread = None
+        self._producer_stop = threading.Event()
+        self._producer_eof = False
+        self._queued_frames = 0
+        self._queue_lock = threading.Lock()
+        # Underrun accounting: silence played because the queue
+        # was empty mid-file (not end of file). Kept for the
+        # log / tests; never treated as the track finishing.
+        self._underrun_episodes = 0
+        self._underrun_seconds = 0.0
+        self._in_underrun = False
+        # Leftover of a block bigger than one callback asked for;
+        # played first next callback, so audio stays in order.
+        self._carry = None
+        # Bumped whenever a stream stops, so a producer thread
+        # from the old stream can never feed the new one.
+        self._generation = 0
+
+    # ---------------- producer thread ----------------
+
+    def _producer_loop(self):
+        """Read decoded blocks from disk into the queue, ahead
+        of playback. Runs on its own thread; never on the audio
+        callback, and never while holding _lock."""
+        generation = self._generation
+        try:
+            while not self._producer_stop.is_set():
+                if generation != self._generation:
+                    return
+                try:
+                    data = self._sound_file.read(
+                        _BLOCK_FRAMES, dtype="float32", always_2d=True)
+                except Exception:
+                    # A read error is not end of file: stop
+                    # producing and let the queued audio play
+                    # out, instead of cutting the show off.
+                    break
+                if len(data) == 0:
+                    break
+                with self._queue_lock:
+                    self._queued_frames += len(data)
+                # Block here (up to a short wait) when the queue
+                # is full, so the producer does not pile up
+                # memory while playback is paused or slow.
+                while not self._producer_stop.is_set():
+                    if generation != self._generation:
+                        return
+                    try:
+                        self._queue.put(data, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                # Queue cap: wait until the callback has drained
+                # below the cap before reading more.
+                while not self._producer_stop.is_set():
+                    with self._queue_lock:
+                        queued = self._queued_frames
+                    if queued < _QUEUE_MAX_SECONDS * self._samplerate:
+                        break
+                    time.sleep(0.02)
+            # Only a clean read to the end of the file is EOF.
+            # A stop request or a read error is not.
+            if not self._producer_stop.is_set() and generation == self._generation:
+                self._producer_eof = True
+                try:
+                    self._queue.put(None, timeout=1.0)
+                except queue.Full:
+                    pass
+        except Exception:
+            pass
+
+    def _start_producer(self):
+        self._producer_stop.clear()
+        self._producer_eof = False
+        self._producer_thread = threading.Thread(
+            target=self._producer_loop, daemon=True,
+            name="audiovault-producer")
+        self._producer_thread.start()
+
+    def _stop_producer(self):
+        """Stop the producer and drain the queue. Must be called
+        before the sound file is closed or re-opened."""
+        self._generation += 1
+        self._carry = None
+        self._producer_stop.set()
+        thread = self._producer_thread
+        self._producer_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        with self._queue_lock:
+            self._queued_frames = 0
+        self._producer_eof = False
+
+    def _queued_seconds(self):
+        with self._queue_lock:
+            return self._queued_frames / float(self._samplerate or 44100)
+
+    def _wait_for_preroll(self):
+        """Wait until about 2 seconds are queued, the file ends,
+        or the timeout runs out. Returns True when playback can
+        start with audio already in hand."""
+        deadline = time.monotonic() + _PREROLL_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if self._producer_eof or self._queued_seconds() >= _PREROLL_SECONDS:
+                return True
+            if self._producer_thread is not None and not self._producer_thread.is_alive():
+                return self._queued_seconds() > 0 or self._producer_eof
+            time.sleep(0.02)
+        return self._queued_seconds() > 0 or self._producer_eof
+
+    # ---------------- file / stream plumbing ----------------
 
     def _open_sound_file(self):
         """(Re)open the current file for reading, positioned at 0."""
@@ -65,27 +224,75 @@ class AudioPlayer:
             self._stream = None
 
     def _callback(self, outdata, frames, _time, _status):
-        """Feed the output stream from the open file, block by block."""
+        """Feed the output stream from the read-ahead queue.
+
+        Never touches the disk or the file: only the producer
+        reads, so a slow drive cannot stall this callback.
+        An empty queue mid-file is silence, not the end — the
+        end is only the producer's None sentinel, drained
+        after every queued block has played.
+        """
         try:
-            data = self._sound_file.read(frames, dtype="float32",
-                                         always_2d=True)
+            filled = 0
+            while filled < frames:
+                if self._carry is not None:
+                    block = self._carry
+                    self._carry = None
+                else:
+                    try:
+                        block = self._queue.get_nowait()
+                    except queue.Empty:
+                        block = None
+                    if block is None:
+                        # Either the queue is empty right now, or
+                        # the producer said end of file. Tell them
+                        # apart: end of file only counts once the
+                        # producer has actually finished.
+                        break
+                n = min(len(block), frames - filled)
+                outdata[filled:filled + n] = block[:n]
+                with self._queue_lock:
+                    self._queued_frames -= n
+                self._frames_done += n
+                filled += n
+                if n < len(block):
+                    # Block was bigger than the callback asked
+                    # for: keep the rest for the next callback,
+                    # in order, instead of re-queueing it behind
+                    # blocks that come later.
+                    self._carry = block[n:]
+            if filled < frames:
+                outdata[filled:] = 0.0
+                if (self._carry is None and self._producer_eof
+                        and self._queue.empty()):
+                    # The file really ran out: this is the
+                    # end-of-file signal. is_playing stays True
+                    # (same as the pygame engine: main.py's
+                    # auto-advance runs inside its "playing"
+                    # timer branch and needs the flag still set
+                    # when the end signal arrives).
+                    self._music_end_seen = True
+                    self._in_underrun = False
+                    raise sd.CallbackStop()
+                # Silence because the disk is behind, not because
+                # the show ended. Count it, but never end here.
+                if not self._in_underrun:
+                    self._in_underrun = True
+                    self._underrun_episodes += 1
+                self._underrun_seconds += (frames - filled) / float(
+                    self._samplerate or 44100)
+            else:
+                self._in_underrun = False
+        except sd.CallbackStop:
+            raise
         except Exception:
-            data = []
-        n = len(data)
-        if n:
-            outdata[:n] = data
-            self._frames_done += n
-        if n < frames:
-            outdata[n:] = 0.0
-            # The file ran out: this is the end-of-file signal.
-            # is_playing stays True (same as the pygame engine:
-            # main.py's auto-advance runs inside its "playing"
-            # timer branch and needs the flag still set when
-            # the end signal arrives).
-            self._music_end_seen = True
-            raise sd.CallbackStop()
+            try:
+                outdata[:] = 0.0
+            except Exception:
+                pass
 
     def _start_stream(self, start_seconds):
+        self._stop_producer()
         self._close_stream()
         self._open_sound_file()
         start_frame = int(max(0.0, start_seconds) * self._samplerate)
@@ -96,11 +303,22 @@ class AudioPlayer:
             self._sound_file.seek(start_frame)
         self._frames_done = 0
         self._music_end_seen = False
+        self._in_underrun = False
+        self._underrun_episodes = 0
+        self._underrun_seconds = 0.0
         channels = self._sound_file.channels
+        # Start the producer and wait for the pre-roll: the
+        # first seconds are already queued before the speaker
+        # ever starts, so a slow drive cannot make the opening
+        # stutter.
+        self._start_producer()
+        self._wait_for_preroll()
         self._stream = sd.OutputStream(
             samplerate=self._samplerate,
             channels=channels,
             dtype="float32",
+            blocksize=_BLOCK_FRAMES,
+            latency="high",
             callback=self._callback,
         )
         self._stream.start()
@@ -117,6 +335,15 @@ class AudioPlayer:
         """Forget any end signal, e.g. a new track starts."""
         self._music_end_seen = False
 
+    def underrun_episodes(self):
+        """How many times playback went silent mid-file because
+        the disk was behind the speaker (not end of file)."""
+        return self._underrun_episodes
+
+    def underrun_seconds(self):
+        """Total seconds of mid-file silence from an empty queue."""
+        return self._underrun_seconds
+
     def music_position_ms(self):
         """Milliseconds since the last play(), or -1 when stopped.
 
@@ -132,6 +359,7 @@ class AudioPlayer:
         """Load an audio file"""
         if os.path.exists(filepath):
             with self._lock:
+                self._stop_producer()
                 self._close_stream()
                 self.current_file = filepath
                 self.paused_position = 0
@@ -154,6 +382,7 @@ class AudioPlayer:
         if self.is_playing:
             position = self.get_position()
             with self._lock:
+                self._stop_producer()
                 self._close_stream()
                 self._close_sound_file()
                 self.paused_position = position
@@ -179,6 +408,7 @@ class AudioPlayer:
     def stop(self):
         """Stop playback"""
         with self._lock:
+            self._stop_producer()
             self._close_stream()
             self._close_sound_file()
             self.is_playing = False
@@ -205,6 +435,7 @@ class AudioPlayer:
             return
         was_playing = self.is_playing
         with self._lock:
+            self._stop_producer()
             self._close_stream()
             self.paused_position = seconds
             # Seeking restarts the stream, so any end signal
