@@ -772,6 +772,18 @@ class VoiceControl:
         if re.search(r"\bstop listening\b", text) or re.search(
                 r"\bturn off listening\b", text):
             return 'stop_listening'
+        # --- Download everything missing: Ashley, 2026-12-14.
+        # "download everything I'm missing", "get all my missing
+        # episodes", "fill in the missing episodes". Checked
+        # before the generic download handlers below, so it is
+        # not taken as a search for a show called "everything".
+        if re.search(
+                r"\b(?:download|get|fetch|fill in)\b.*"
+                r"\b(?:everything|all)\b.*\bmissing\b"
+                r"|\b(?:download|get|fetch|fill in)\b.*"
+                r"\bmissing (?:episodes?|seasons?|shows?)\b",
+                text):
+            return 'download_everything_missing'
         # --- Download all: bug 5 fix, 2026-12-01. "download all"
         # (or "download them all") after a voice search means
         # download every result she just heard. Only the bare

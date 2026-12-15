@@ -106,6 +106,15 @@ except ImportError:
     seasons_from_names = dedupe_results_by_season = None
     split_missing = format_season_list = None
     LIBRARY_CHECK_AVAILABLE = False
+try:
+    import missing_episodes as missing_eps
+    MISSING_EPS_AVAILABLE = True
+except ImportError:
+    # missing_episodes.py ships with main.py. If it is missing,
+    # "download everything I'm missing" says it is not available
+    # instead of crashing.
+    missing_eps = None
+    MISSING_EPS_AVAILABLE = False
 
 try:
     import livetv_client as livetv
@@ -305,6 +314,7 @@ _WORK_COMMANDS = (
     'list_shows', 'list_channels', 'whats_next',
     'livetv_guide', 'fix_mixed_channels',
     'delete_channel_downloads',
+    'download_everything_missing',
 )
 
 # Libraries Audio Vault TV needs, that the app gets and
@@ -813,6 +823,10 @@ class PlayerFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._on_download_status, download_status_item)
         cancel_downloads_item = vault_menu.Append(wx.ID_ANY, "Cancel Downloads", "Stop any downloads running in the background")
         self.Bind(wx.EVT_MENU, self._on_cancel_downloads, cancel_downloads_item)
+        # Ashley, 2026-12-14: menu way to do what "download
+        # everything I'm missing" does by voice.
+        everything_missing_item = vault_menu.Append(wx.ID_ANY, "Download Everything I'm Missing", "Check every show and download every missing season and episode into its season folder, in the background")
+        self.Bind(wx.EVT_MENU, lambda e: self._download_everything_missing(), everything_missing_item)
         menubar.Append(vault_menu, "&AudioVault")
         
         # YouTube menu
@@ -1845,18 +1859,41 @@ class PlayerFrame(wx.Frame):
                 folder_idx, filepath = entry
             except Exception:
                 continue
-            season = None
             try:
-                folder_name = Path(folders[folder_idx]).name
+                folder = folders[folder_idx]
             except Exception:
-                folder_name = ""
-            season = self._season_number_of_name(folder_name)
-            if season is None:
-                season = self._season_number_of_name(
-                    Path(filepath).name)
+                folder = ""
+            season = self._season_of_entry(folder, filepath)
             if season is not None and season not in seasons:
                 seasons[season] = idx
         return seasons
+
+    def _season_of_entry(self, folder, filepath):
+        """Season number for one playlist entry, or None.
+
+        Ashley, 2026-12-14: the season switcher only showed one
+        season of Classic Doctor Who. Each story there sits in
+        its own folder under the season folder, for example
+        "Classic Doctor Who - Season 01 Part 1 (1963)\\...\\
+        1_00 Pilot Episode", so the episode's own folder name
+        has no season in it. Look at the folder, then the file
+        name, then up to three parent folders, so the season
+        folder above the story folder is found. Doctor Who's
+        "series 10" folder is found the same way, from its
+        parent "Doctor Who - Season 10 (2017)".
+        """
+        names = []
+        if folder:
+            names.append(Path(folder).name)
+        if filepath:
+            names.append(Path(filepath).name)
+        if folder:
+            names.extend(p.name for p in list(Path(folder).parents)[:3])
+        for name in names:
+            season = self._season_number_of_name(name)
+            if season is not None:
+                return season
+        return None
 
     def _seasons_of_channel(self, channel_name):
         """Seasons a channel has, without switching to it.
@@ -2059,11 +2096,11 @@ class PlayerFrame(wx.Frame):
             self, f"Switch to a season of {channel}:",
             "Switch Season", items)
         try:
-            current_season = self._season_number_of_name(
-                self.playlist.get_current_folder_name())
-            if current_season is None:
-                current_season = self._season_number_of_name(
-                    self.playlist.get_current_file_name())
+            current = self.playlist.get_current()
+            current_season = None
+            if current:
+                current_season = self._season_of_entry(
+                    self.playlist.folders[current[0]], current[1])
             if current_season in ordered:
                 dlg.SetSelection(ordered.index(current_season))
         except Exception:
@@ -3182,6 +3219,12 @@ class PlayerFrame(wx.Frame):
             # "Samantha, download all" — after a voice search
             # has spoken its results, download all of them.
             self._vault_voice_download_all()
+            return
+        elif command == 'download_everything_missing':
+            # "Samantha, download everything I'm missing"
+            # (Ashley, 2026-12-14): every missing season and
+            # episode of every show, in one go.
+            self._download_everything_missing()
             return
         elif command == 'stop_listening':
             # "Samantha, stop listening" — turn every listening
@@ -5673,6 +5716,458 @@ class PlayerFrame(wx.Frame):
                 return
         self._queue_missing_seasons(results, kind, query)
 
+    # ---- Download everything missing (Ashley, 2026-12-14) ----
+    # "Have Samantha look for all the episodes that are missing
+    # and put them into each season folder, and for each show
+    # that is missing, put the episodes in there. I would like
+    # everything to download at once, and make it faster."
+    #
+    # One command checks every show, then downloads every
+    # missing season and every season with missing episodes,
+    # with no question per show. Shows are checked 4 at a time
+    # and downloads run 2 at a time — more than that risks
+    # AudioVault failing or blocking downloads. A season with
+    # gaps is downloaded to a staging folder and only the
+    # episodes she does not have are moved into her season
+    # folder; the rest of the staging folder is deleted.
+    # Season folders already on the drive but not in the
+    # channel are added to the channel, not downloaded again.
+    # Stops if the drive gets below 20 GB free. Cancel
+    # Downloads stops it.
+
+    _MISSING_MIN_FREE_GB = 20
+    _MISSING_SCAN_WORKERS = 4
+    _MISSING_DOWNLOAD_WORKERS = 2
+    _MISSING_STAGING = "_missing_staging"
+
+    def _download_everything_missing(self):
+        """Start the check of every show, then the downloads."""
+        if not MISSING_EPS_AVAILABLE or not AV_AVAILABLE or av is None:
+            self._tell_ashley("Getting missing episodes is not available "
+                              "right now, Ashley.")
+            return
+        if getattr(self, "_missing_run_active", False):
+            self._tell_ashley("I'm already getting your missing episodes, "
+                              "Ashley. Say download status to hear how "
+                              "it is going.")
+            return
+        if getattr(self, "_vault_download_active", False):
+            self._tell_ashley("I'm already downloading something, Ashley. "
+                              "Ask me again when it finishes.")
+            return
+        if not self._vault_ensure_login():
+            return
+        channel_map = getattr(self.channels, "channels", None) or {}
+        snapshot = {name: list((data or {}).get("folders") or [])
+                    for name, data in channel_map.items()
+                    if (data or {}).get("folders")}
+        if not snapshot:
+            self._tell_ashley("You don't have any shows yet, Ashley.")
+            return
+        self._missing_run_active = True
+        self._bg_cancel_requested = False
+        self._missing_status = (f"Checking {len(snapshot)} shows for "
+                                "missing episodes")
+        self._tell_ashley(f"Checking all {len(snapshot)} of your shows for "
+                          "missing seasons and episodes, Ashley. You can "
+                          "keep watching.")
+        threading.Thread(target=self._missing_scan_thread,
+                         args=(snapshot,), daemon=True).start()
+
+    @staticmethod
+    def _missing_show_root(folders, shows_dir):
+        """The show's own folder under the shows folder, e.g.
+        D:\\Shows and Movies\\Shows\\American Dad, or None."""
+        from collections import Counter
+        if not shows_dir:
+            return None
+        base = os.path.normcase(os.path.abspath(shows_dir))
+        tops = Counter()
+        for folder in folders:
+            full = os.path.abspath(folder)
+            if os.path.normcase(full).startswith(base + os.sep):
+                tops[full[len(base) + 1:].split(os.sep)[0]] += 1
+        if not tops:
+            return None
+        return os.path.join(shows_dir, tops.most_common(1)[0][0])
+
+    def _missing_show_title(self, child_names, channel):
+        """The show's AudioVault title, from its season folder
+        names: "American Dad! - Season 01 (2005)" -> "American
+        Dad!", "Classic Doctor Who - Season 02 Part 1 (1964)" ->
+        "Classic Doctor Who". Falls back to the channel name, so
+        a channel called "curb" is still checked as "Curb Your
+        Enthusiasm" when its folders say so."""
+        import re
+        for name in sorted(child_names, key=str.lower):
+            if self._season_number_of_name(name) is None:
+                continue
+            title = re.split(r"\s+-\s+season\b|\s+season\s+\d", name, 1,
+                             flags=re.IGNORECASE)[0].strip(" -")
+            if title:
+                return title
+        return channel
+
+    def _missing_target_folder(self, info):
+        """Where new episodes of a season go: the season folder
+        that holds its episodes. When a season is split into
+        story folders (Classic Doctor Who), their shared season
+        folder; otherwise the folder holding most of them."""
+        folders = list((info.get("folders") or {}).keys())
+        if len(folders) > 1:
+            try:
+                common = os.path.commonpath(folders)
+                if self._season_number_of_name(
+                        os.path.basename(common)) is not None:
+                    return common
+            except ValueError:
+                pass
+        return missing_eps.main_folder_of(info)
+
+    def _missing_scan_one(self, channel, folders, shows_dir):
+        """Check one show. Runs in a worker thread.
+
+        Returns (jobs, note, extra_folders): downloads to do,
+        a spoken summary for the log, and season folders that
+        are on the drive but not in the channel yet.
+        """
+        root = self._missing_show_root(folders, shows_dir)
+        if not root or not os.path.isdir(root):
+            return [], None, []
+        pl = PlaylistManager()
+        pl.add_folders([f for f in folders if os.path.isdir(f)])
+        entries = [(self._season_of_entry(pl.folders[i], fp), str(fp))
+                   for i, fp in pl.playlist]
+        owned = missing_eps.owned_by_season(entries)
+        child_names = [d for d in os.listdir(root)
+                       if os.path.isdir(os.path.join(root, d))
+                       and d != self._MISSING_STAGING]
+        # Season folders on the drive that the channel does not
+        # list yet: add them to the channel, do not download them.
+        on_disk = set()
+        extra = []
+        for d in child_names:
+            season = self._season_number_of_name(d)
+            if season is None or season in owned:
+                continue
+            found = self._folders_with_mp3_files(os.path.join(root, d))
+            if found:
+                on_disk.add(season)
+                extra.extend(found)
+        title = self._missing_show_title(child_names, channel)
+        results = av.search(title, kind="shows")
+        exact = self._exact_show_results(results, title) or []
+        if not exact:
+            return [], None, extra
+        av_seasons = missing_eps.season_results(exact)
+        try:
+            expected = missing_eps.tvmaze_season_counts(
+                title, missing_eps.year_hint(child_names))
+        except Exception:
+            expected = None
+        plan = missing_eps.build_plan(owned, av_seasons, expected)
+        plan["missing_seasons"] = [s for s in plan["missing_seasons"]
+                                   if s not in on_disk]
+        jobs = []
+        for season in plan["missing_seasons"]:
+            for r in av_seasons[season]:
+                jobs.append({"mode": "season", "channel": channel,
+                             "root": root, "name": r[1], "url": r[2],
+                             "season": season})
+        for season, _have, _want in plan["gap_seasons"]:
+            info = owned[season]
+            target = self._missing_target_folder(info)
+            if not target:
+                continue
+            for r in av_seasons[season]:
+                jobs.append({"mode": "gap", "channel": channel,
+                             "root": root, "name": r[1], "url": r[2],
+                             "season": season, "info": info,
+                             "target": target})
+        note = missing_eps.describe_plan(title, plan) if jobs else None
+        return jobs, note, extra
+
+    def _missing_scan_thread(self, snapshot):
+        """Check every show, 4 at a time, then start downloading."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        jobs, notes, extra = [], [], {}
+        try:
+            shows_dir = av.load_download_dir(kind="shows")
+        except Exception:
+            shows_dir = ""
+        done = 0
+        with ThreadPoolExecutor(
+                max_workers=self._MISSING_SCAN_WORKERS) as pool:
+            futures = {pool.submit(self._missing_scan_one, ch, folders,
+                                   shows_dir): ch
+                       for ch, folders in snapshot.items()}
+            for fut in as_completed(futures):
+                channel = futures[fut]
+                done += 1
+                try:
+                    show_jobs, note, show_extra = fut.result()
+                except Exception as e:
+                    self.logger.log_error(
+                        f"MISSING EPISODES CHECK ERROR: {channel} - {e}")
+                    show_jobs, note, show_extra = [], None, []
+                jobs.extend(show_jobs)
+                if note:
+                    notes.append(note)
+                if show_extra:
+                    extra[channel] = set(show_extra)
+                self._missing_status = (f"Checked {done} of {len(snapshot)} "
+                                        "shows for missing episodes")
+                wx.CallAfter(self.status_label.SetLabel, self._missing_status)
+        wx.CallAfter(self._missing_scan_done, jobs, notes, extra,
+                     len(snapshot))
+
+    def _missing_scan_done(self, jobs, notes, extra, checked):
+        """Say what was found, then start the downloads."""
+        for note in notes:
+            self.logger.log_channel("VAULT", "MISSING", note)
+        if getattr(self, "_bg_cancel_requested", False):
+            jobs = []
+        if not jobs:
+            state = {"seasons": 0, "episodes": 0, "failed": 0,
+                     "low_space": False, "touched": extra}
+            self._missing_download_done(state, 0, checked_only=checked)
+            return
+        new_seasons = {(j["channel"], j["season"]) for j in jobs
+                       if j["mode"] == "season"}
+        gap_seasons = {(j["channel"], j["season"]) for j in jobs
+                       if j["mode"] == "gap"}
+        shows = sorted({j["channel"] for j in jobs}, key=str.lower)
+        bits = []
+        if new_seasons:
+            n = len(new_seasons)
+            bits.append(f"{n} missing season{'s' if n != 1 else ''}")
+        if gap_seasons:
+            n = len(gap_seasons)
+            bits.append(f"{n} season{'s' if n != 1 else ''} with "
+                        "missing episodes")
+        msg = (f"I checked all {checked} shows, Ashley. I'm getting "
+               + " and ".join(bits) + f", for {', '.join(shows)}. "
+               "You can keep watching.")
+        self._tell_ashley(msg)
+        self._vault_download_active = True
+        threading.Thread(target=self._missing_download_thread,
+                         args=(jobs, extra), daemon=True).start()
+
+    def _missing_run_job(self, job, lock, state):
+        """Download one season and put it where it belongs.
+        Runs in a download worker thread."""
+        import shutil
+
+        def progress(percent, total_size, filename):
+            if getattr(self, "_bg_cancel_requested", False):
+                raise _BackgroundDownloadCancelled()
+
+        if job["mode"] == "season":
+            dest = job["root"]
+        else:
+            dest = os.path.join(job["root"], self._MISSING_STAGING,
+                                av.sanitize_filename(job["name"]))
+        os.makedirs(dest, exist_ok=True)
+        try:
+            filepath = av.download(job["url"], destination=dest,
+                                   progress_callback=progress)
+            if not filepath:
+                raise RuntimeError("the download returned nothing; the "
+                                   "AudioVault login may have expired")
+            if filepath.lower().endswith(".zip"):
+                if not self._vault_extract_zip_files(job["name"], filepath):
+                    raise RuntimeError("the zip could not be extracted")
+                extracted = os.path.join(os.path.dirname(filepath),
+                                         av.sanitize_filename(job["name"]))
+            else:
+                extracted = os.path.dirname(filepath)
+        except BaseException:
+            self._cleanup_partial_download(job["name"], dest)
+            if job["mode"] == "gap":
+                shutil.rmtree(dest, ignore_errors=True)
+            raise
+        if job["mode"] == "season":
+            with lock:
+                state["seasons"] += 1
+                state["touched"].setdefault(job["channel"], set()).add(
+                    extracted)
+            return
+        # A season with gaps: move in only the episodes she does
+        # not have, then delete the rest of the staging folder.
+        try:
+            staged = []
+            for walk_root, _dirs, files in os.walk(extracted):
+                staged.extend(os.path.join(walk_root, f) for f in files
+                              if f.lower().endswith(".mp3"))
+            added = 0
+            with lock:
+                info = job["info"]
+                for path in sorted(staged):
+                    name = os.path.basename(path)
+                    if not missing_eps.files_to_add([name], job["season"],
+                                                    info):
+                        continue
+                    out = os.path.join(job["target"], name)
+                    if os.path.exists(out):
+                        continue
+                    shutil.move(path, out)
+                    added += 1
+                    key = missing_eps.episode_key(name)
+                    if key and key[0] == job["season"]:
+                        info["episodes"].add(key[1])
+                    info["titles"].add(missing_eps.title_key(name))
+                    info["count"] += 1
+                state["episodes"] += added
+                if added:
+                    state["touched"].setdefault(job["channel"], set()).add(
+                        job["target"])
+        finally:
+            shutil.rmtree(dest, ignore_errors=True)
+
+    def _missing_download_thread(self, jobs, extra):
+        """Run the downloads, 2 at a time."""
+        import shutil
+        from concurrent.futures import ThreadPoolExecutor
+        lock = threading.Lock()
+        state = {"done": 0, "seasons": 0, "episodes": 0, "failed": 0,
+                 "low_space": False,
+                 "touched": {ch: set(f) for ch, f in extra.items()}}
+        total = len(jobs)
+        min_free = self._MISSING_MIN_FREE_GB * 1024 ** 3
+
+        def run(job):
+            if getattr(self, "_bg_cancel_requested", False) \
+                    or state["low_space"]:
+                return
+            try:
+                if shutil.disk_usage(job["root"]).free < min_free:
+                    state["low_space"] = True
+                    return
+            except Exception:
+                pass
+            try:
+                self._missing_run_job(job, lock, state)
+            except _BackgroundDownloadCancelled:
+                return
+            except Exception as e:
+                self.logger.log_error(
+                    f"MISSING EPISODES DOWNLOAD ERROR: {job['name']} - {e}")
+                with lock:
+                    state["failed"] += 1
+            with lock:
+                state["done"] += 1
+                self._missing_status = (f"Getting missing episodes: "
+                                        f"{state['done']} of {total} "
+                                        "downloads done")
+            wx.CallAfter(self.status_label.SetLabel, self._missing_status)
+
+        with ThreadPoolExecutor(
+                max_workers=self._MISSING_DOWNLOAD_WORKERS) as pool:
+            list(pool.map(run, jobs))
+        for root in {j["root"] for j in jobs}:
+            staging = os.path.join(root, self._MISSING_STAGING)
+            try:
+                if os.path.isdir(staging) and not os.listdir(staging):
+                    os.rmdir(staging)
+            except Exception:
+                pass
+        wx.CallAfter(self._missing_download_done, state, total)
+
+    def _missing_add_to_channels(self, touched):
+        """Add new season folders to each show's channel, so the
+        season switcher and playback see them. Nothing is removed.
+        Returns the names of the channels that changed."""
+        changed = []
+        channel_map = getattr(self.channels, "channels", None) or {}
+        for channel, paths in (touched or {}).items():
+            data = channel_map.get(channel)
+            if not data:
+                continue
+            existing = list(data.get("folders") or [])
+            seen = {os.path.normcase(os.path.abspath(f)) for f in existing}
+            new = []
+            for path in sorted(paths):
+                for folder in self._folders_with_mp3_files(path):
+                    key = os.path.normcase(os.path.abspath(folder))
+                    if key not in seen:
+                        seen.add(key)
+                        new.append(folder)
+            # A season folder that got new episodes may already be
+            # listed; its saved file list must be rebuilt either way.
+            data.pop("cached_playlist", None)
+            if new:
+                data["folders"] = existing + new
+            changed.append(channel)
+        if changed:
+            try:
+                self.channels._create_backup()
+            except Exception:
+                pass
+            self.channels.save_channels()
+            current = getattr(self.channels, "current_channel", None)
+            if current in changed and not getattr(
+                    self.player, "is_playing", False):
+                try:
+                    self.playlist = PlaylistManager()
+                    self._load_current_channel()
+                    self._update_display()
+                except Exception as e:
+                    self.logger.log_error(f"MISSING RELOAD ERROR: {e}")
+        return changed
+
+    def _missing_download_done(self, state, total, checked_only=None):
+        """Say what was added. Runs on the main thread."""
+        self._vault_download_active = False
+        self._missing_run_active = False
+        self._missing_status = None
+        cancelled = getattr(self, "_bg_cancel_requested", False)
+        self._bg_cancel_requested = False
+        try:
+            changed = self._missing_add_to_channels(state["touched"])
+        except Exception as e:
+            self.logger.log_error(f"MISSING CHANNEL UPDATE ERROR: {e}")
+            changed = []
+        bits = []
+        if state["seasons"]:
+            n = state["seasons"]
+            bits.append(f"{n} missing season{'s' if n != 1 else ''}")
+        if state["episodes"]:
+            n = state["episodes"]
+            bits.append(f"{n} missing episode{'s' if n != 1 else ''}")
+        if checked_only is not None:
+            msg = (f"I checked all {checked_only} shows, Ashley. AudioVault "
+                   "doesn't have anything you are missing.")
+            if changed:
+                msg += (" I found seasons on your drive that were not in "
+                        "your channels, and added them to "
+                        + ", ".join(changed) + ".")
+        elif bits:
+            msg = ("Done, Ashley. I added " + " and ".join(bits)
+                   + (f" to {', '.join(changed)}." if changed else "."))
+        else:
+            msg = ("Done, Ashley. The seasons I downloaded only had "
+                   "episodes you already have, so nothing new was added.")
+        if cancelled:
+            msg = "I stopped getting your missing episodes, Ashley. " + msg
+        if state["low_space"]:
+            msg += (f" I stopped early because your drive has less than "
+                    f"{self._MISSING_MIN_FREE_GB} gigabytes free.")
+        if state["failed"]:
+            n = state["failed"]
+            msg += (f" {n} download{'s' if n != 1 else ''} did not work. "
+                    "Say download everything I'm missing again to "
+                    "try them again.")
+        self._tell_ashley(msg)
+        # Downloads asked for while this ran waited their turn.
+        pending = getattr(self, "_voice_download_pending", None) or []
+        if pending:
+            batch = pending.pop(0)
+            self._voice_download_pending = pending
+            b_results, b_kind, b_query, b_already, b_show = batch
+            self._queue_voice_downloads(b_results, b_kind, b_query,
+                                        already_have=b_already,
+                                        show_name=b_show)
+
     # ---- YouTube voice search and download ----
     # Mirrors the AudioVault voice flow above: search by voice, hear
     # the first few titles, then "download it" for the first one, or
@@ -6027,6 +6522,8 @@ class PlayerFrame(wx.Frame):
         including while something is playing.
         """
         parts = []
+        if getattr(self, "_missing_status", None):
+            parts.append(self._missing_status)
         queue = getattr(self, "download_queue", None) or []
         idx = getattr(self, "download_queue_index", 0)
         if idx < len(queue):
