@@ -721,6 +721,28 @@ class VoiceControl:
             if m:
                 return ('livetv_guide', m.group(1).strip())
 
+        # --- Next episode: Ashley, 2026-12-17. "next file" and
+        # "next episode" were taken by the TV guide check below
+        # (it matches any "next"), so they read the guide
+        # instead of going to the next episode. A command with
+        # "next episode/file/track" in it goes to the next file,
+        # unless it is a question ("what's the next episode"),
+        # which is still the guide.
+        if (re.search(r"\bnext\s+(?:episode|file|track)\b", text)
+                and not re.search(r"\bwhat|\bwhich|\btell me|\bguide\b",
+                                  text)):
+            return 'next_file'
+        # "next channel" and "next season" had the same problem
+        # ("previous channel" / "previous season" always worked).
+        if (re.search(r"\bnext\s+channel\b", text)
+                and not re.search(r"\bwhat|\bwhich|\btell me|\bguide\b",
+                                  text)):
+            return 'next_channel'
+        if (re.search(r"\bnext\s+(?:season|folder)\b", text)
+                and not re.search(r"\bwhat|\bwhich|\btell me|\bguide\b",
+                                  text)):
+            return 'next_folder'
+
         # --- TV guide: Honey asked 2026-11-23 for the whole
         # TV guide of what is coming up next, read by Samantha.
         # Checked before search, so "what's next" is not
@@ -842,6 +864,20 @@ class VoiceControl:
         if season_cmd is not None:
             return season_cmd
 
+        # --- Previous episode: Ashley, 2026-12-17. Only "previous
+        # file" / "previous track" / "last file" went back one
+        # episode. "previous episode", "play the previous
+        # episode" and "go back an episode" did something else:
+        # nothing, a search for a show called "previous episode",
+        # and a 10 second rewind. Checked before the play-a-named-
+        # channel and rewind handlers below, so those phrases
+        # reach the previous file instead.
+        if re.search(
+                r"\b(?:previous|last|prior)\s+(?:episode|file|track)\b"
+                r"|\b(?:go\s+)?back\s+(?:an|one|1)\s+episode\b"
+                r"|\bepisode\s+before\b",
+                text):
+            return 'prev_file'
         # --- Play a named channel/show: Ashley, 2026-11-26.
         # After Samantha reads the list of shows, Ashley picks
         # one by name: "play Friends", "watch Classic Doctor
