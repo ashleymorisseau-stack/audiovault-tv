@@ -548,6 +548,33 @@ class VoiceControl:
         # before any command matching (see _normalise_heard).
         text = _normalise_heard(text)
 
+        # --- "I'm leaving" / "I'm back": Ashley, 2026-12-17.
+        # Pause while she is away, play from the same spot when
+        # she is back. Checked first: "I'll be right back" has
+        # "back" in it, which the rewind check below would
+        # otherwise take, and "hi, I'm back" would be a greeting.
+        if re.search(
+                r"\b(?:i'm|i am|im)\s+(?:leaving|heading out|stepping out"
+                r"|going out|going away|going to leave|gonna leave)\b"
+                r"|\b(?:be|i'll be|ill be|i will be)\s+right back\b"
+                r"|\bi(?:'ll| will|ll) be back\b|\bbrb\b"
+                r"|\bpause (?:it )?(?:until|till|while) i\b",
+                text):
+            return 'im_leaving'
+        if re.search(r"\b(?:i'm|i am|im)\s+(?:back|home)\b", text):
+            return 'im_back'
+        # "start over" / "play it from the beginning" (Ashley,
+        # 2026-12-17). Checked before rewind and play below.
+        if re.search(
+                r"\bstart (?:it |this |the episode |the show )?over\b"
+                r"|^(?:play |start |go to |go )?(?:it |this |the episode "
+                r"|this episode |the show )?(?:from|at|back to) the "
+                r"(?:very )?(?:beginning|start)(?: please)?$"
+                r"|\brestart (?:it|this|the episode|the show|episode)\b"
+                r"|\bstart (?:it |this |the episode )?again\b",
+                text):
+            return 'restart_episode'
+
         # --- Name: Honey asked 2026-11-23 that Samantha learn her
         # name when she tells it to her, and remember it. Checked
         # before search/download/play, so "my name is Honey" is not

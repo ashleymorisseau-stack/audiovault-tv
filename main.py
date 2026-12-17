@@ -356,6 +356,13 @@ _REQUIRED_LIBRARIES = (
 # about 40 MB from alphacephei.com (the Vosk model list).
 _VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
 _VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+# Ashley, 2026-12-17: "make her listen to me carefully." The
+# small model above (40 MB) mishears a lot. The medium English
+# model (125 MB, same Vosk family) hears far more accurately and
+# still loads in seconds. When its folder is beside main.py, it
+# is used; when it is not there, the small model is used, and
+# the small model is still the one the app downloads by itself.
+_VOSK_BETTER_MODEL_NAME = "vosk-model-en-us-0.22-lgraph"
 # The download (zip) plus the extracted model need room: fail
 # plainly instead of filling the disk.
 _VOSK_MODEL_MIN_FREE_BYTES = 200_000_000
@@ -365,13 +372,16 @@ _VOSK_MODEL_MIN_FREE_BYTES = 200_000_000
 # by the names they appear in her NVDA fishy settings (custom
 # voices) or in Fish Audio's free built-in list. The reference
 # ids are 32-hex; a raw id pasted into config.ini works too.
+# Ashley, 2026-12-17: "I would like to keep Ariana Grande's voice,
+# let's get rid of the other voices." Ariana Grande is now the only
+# voice: the other Fish voices (Dolly Pardon, Josh, Sarah, Selene,
+# Taylor) and the Edge "Aria" choice are gone from the Voice menu,
+# and her recorded clips in sounds/ were remade in Ariana's voice
+# (originals in ~/audiovault-tv-voice-backup). Edge Aria is kept
+# only as a hidden backup, used when Fish Audio cannot be reached,
+# so Samantha never goes silent.
 _FISH_VOICES = {
     "Ariana Grande": "0c793bf68b534d168357c09a50e9b423",
-    "Dolly Pardon": "234e60f891c1414dabf5737c98190e1c",
-    "Josh": "f13958f6a0424bc7b3ea18a209bd0910",
-    "Sarah": "933563129e564b19a115bedd57b7406a",
-    "Selene": "b347db033a6549378b48d00acb0d06cd",
-    "Taylor": "cfc33da8775c47afacccf4eebabe44dc",
 }
 
 # The Voice menu's Edge option. Saving it in samantha_fish_voice
@@ -408,7 +418,9 @@ class PlayerFrame(wx.Frame):
         try:
             if VoiceControl is None:
                 raise ImportError("voice_control is not available")
-            self.voice = VoiceControl()
+            # The better listening model when it is there (see
+            # _vosk_model_dir), not always the small one.
+            self.voice = VoiceControl(model_path=str(self._vosk_model_dir()))
             self.voice_available = True
         except Exception as e:
             print(f"Voice control not available: {e}")
@@ -639,7 +651,7 @@ class PlayerFrame(wx.Frame):
         self._update_title()
         
         # Play startup sound
-        self._play_startup_sound()
+        startup_song_ms = self._play_startup_sound()
         
         self.logger.log_playback("STARTUP", f"Total startup: {time.time()-t0:.2f}s")
         
@@ -656,7 +668,11 @@ class PlayerFrame(wx.Frame):
         # confirmed ready before she is asked anything, and
         # listening still only starts after the greeting
         # finishes, so her answer is never lost.
-        wx.CallLater(2500, self._show_greeting_dialog)
+        # Ashley, 2026-12-17: when the startup song plays, the
+        # greeting waits until it has finished, so Samantha does
+        # not cut it off (a new clip stops the one playing).
+        wx.CallLater(max(2500, startup_song_ms + 500),
+                     self._show_greeting_dialog)
 
         # Ashley, 2026-11-26: quiet NVDA shortly after the window
         # opens, so it stops talking while she is in the app. Samantha
@@ -879,10 +895,8 @@ class PlayerFrame(wx.Frame):
             # in this file; the handler picks the item by event id.
             self.Bind(wx.EVT_MENU, self._on_voice_select, item)
             self._voice_menu_items[item.GetId()] = (item, _vname)
-        item = voice_menu.Append(wx.ID_ANY, _EDGE_VOICE_OPTION,
-                                 kind=wx.ITEM_CHECK)
-        self.Bind(wx.EVT_MENU, self._on_voice_select, item)
-        self._voice_menu_items[item.GetId()] = (item, _EDGE_VOICE_OPTION)
+        # No Edge "Aria" item any more (Ashley, 2026-12-17): Ariana
+        # Grande is the only voice. Aria is still the hidden backup.
         voice_menu.AppendSeparator()
         voice_sample = voice_menu.Append(wx.ID_ANY, "Hear a Sample")
         self.Bind(wx.EVT_MENU, self._on_voice_sample, voice_sample)
@@ -1253,6 +1267,126 @@ class PlayerFrame(wx.Frame):
                     self.playlist.get_current_file_name())
                 self.status_label.SetLabel(msg)
                 self._answer_in_samantha_voice(msg)
+
+    # ---- "I'm leaving" / "I'm back" (Ashley, 2026-12-17) ----
+    # When she steps away, the show used to keep going on to the
+    # next episodes with nobody listening. "Samantha, I'm leaving"
+    # (or "be right back") pauses right where she is; "I'm back"
+    # plays from that same spot. A paused show never moves on to
+    # the next episode, so nothing is missed. Live TV can't be
+    # paused, so it is stopped and the same channel is put back
+    # on when she is back.
+
+    def _im_leaving(self):
+        """Pause for Ashley while she is away."""
+        name = self._get_user_name()
+        to = f", {name}" if name else ""
+        if getattr(self, "livetv_process", None):
+            live = getattr(self, "_livetv_last_channel", None) or {}
+            self._livetv_stop_stream()
+            self._update_title()
+            self._away_live = True
+            channel = live.get("name") or "Live TV"
+            msg = (f"Okay{to}. I turned off {channel}. Say I'm back "
+                   "when you come back, and I'll put it back on.")
+        elif getattr(self.player, "is_playing", False):
+            self.player.pause()
+            try:
+                self._save_current_channel_state()
+            except Exception:
+                pass
+            self._away_live = False
+            msg = (f"Okay{to}. I paused "
+                   + self._spoken_episode(
+                       self.playlist.get_current_file_name())
+                   + ". Say I'm back when you come back, and I'll "
+                   "play it from the beginning.")
+        else:
+            msg = (f"Okay{to}. Nothing is playing, so you won't miss "
+                   "anything.")
+        self.logger.log_playback("AWAY", "I'm leaving")
+        self._tell_ashley(msg)
+
+    def _im_back(self):
+        """Play from where Ashley left off."""
+        name = self._get_user_name()
+        hello = f"Welcome back{', ' + name if name else ''}."
+        self.logger.log_playback("AWAY", "I'm back")
+        live = getattr(self, "_livetv_last_channel", None)
+        if (getattr(self, "_away_live", False) and live
+                and not getattr(self, "livetv_process", None)):
+            self._away_live = False
+            self._tell_ashley(f"{hello} Putting {live.get('name', 'Live TV')} "
+                              "back on.")
+            self._livetv_play(live)
+            return
+        self._away_live = False
+        if getattr(self, "livetv_process", None):
+            self._tell_ashley(f"{hello} Live TV is still on.")
+            return
+        if getattr(self.player, "is_playing", False):
+            self._tell_ashley(
+                f"{hello} "
+                + self._spoken_episode(self.playlist.get_current_file_name())
+                + " is still playing. Say start over to hear it from "
+                "the beginning.")
+            return
+        if not self.playlist.get_current():
+            self._tell_ashley(f"{hello} Pick a show and I'll play it.")
+            return
+        # Ashley, 2026-12-17: when she is back, the episode plays
+        # from the very beginning, not from where it was paused.
+        if not self._play_from_beginning():
+            self._tell_ashley(f"{hello} I couldn't open that episode. "
+                              "Check if your external drive is "
+                              "connected.")
+            return
+        self._tell_ashley(f"{hello} Playing "
+                          + self._spoken_episode(
+                              self.playlist.get_current_file_name())
+                          + " from the beginning.")
+
+    def _play_from_beginning(self):
+        """Play the current episode from 0:00. Returns True if it
+        is playing. Works whether it was playing, paused, or not
+        loaded yet."""
+        if not self.playlist.get_current():
+            return False
+        if not self.player.current_file:
+            if not self._load_current_file():
+                return False
+        if getattr(self.player, "is_playing", False):
+            self.player.set_position(0)
+        else:
+            # play() starts from paused_position.
+            self.player.paused_position = 0
+            self.player.play()
+        try:
+            self._save_current_channel_state(quiet=True)
+        except Exception:
+            pass
+        self._update_display()
+        return True
+
+    def _restart_episode(self):
+        """"Samantha, start over" (Ashley, 2026-12-17): play the
+        episode that is on from the very beginning."""
+        if getattr(self, "livetv_process", None):
+            self._tell_ashley("Live TV can't start over. It is always "
+                              "playing live.")
+            return
+        if not self.playlist.get_current():
+            self._tell_ashley("Nothing is on right now. Pick a show and "
+                              "I'll play it.")
+            return
+        if not self._play_from_beginning():
+            self._tell_ashley("I couldn't open that episode. Check if "
+                              "your external drive is connected.")
+            return
+        self._tell_ashley("Starting over: "
+                          + self._spoken_episode(
+                              self.playlist.get_current_file_name())
+                          + ".")
 
     def _start_playback(self):
         """Stop any live stream and start/resume local MP3 playback.
@@ -2229,6 +2363,12 @@ class PlayerFrame(wx.Frame):
                             f"{next_folder}/{next_file}",
                             "File finished"
                         )
+                        # Ashley, 2026-12-17: the TV-remote click
+                        # when the next episode (or next season)
+                        # starts by itself, like a channel change.
+                        # It plays on the clip player, so it never
+                        # interrupts the show.
+                        self._play_sound_effect("remote.mp3")
                         
                         if self._load_current_file():
                             self.player.play()
@@ -2904,6 +3044,13 @@ class PlayerFrame(wx.Frame):
         answer.
         """
         name = command[0] if isinstance(command, tuple) else command
+        # Ashley, 2026-12-17: record what Samantha heard and what
+        # she made of it, so a mishearing can be found in the log
+        # and taught to her (see _normalise_heard).
+        try:
+            self.logger.log_playback("HEARD", f"{text!r} -> {command}")
+        except Exception:
+            pass
         if name in _WORK_COMMANDS:
             pending = getattr(self, "_pending_voice_command_timer", None)
             if pending is not None:
@@ -3162,6 +3309,18 @@ class PlayerFrame(wx.Frame):
             # now (see _toggle_play_pause) — no extra "Command
             # recognized" over it.
             self._toggle_play_pause()
+            return
+        elif command == 'im_leaving':
+            # "Samantha, I'm leaving" (Ashley, 2026-12-17).
+            self._im_leaving()
+            return
+        elif command == 'im_back':
+            # "Samantha, I'm back" (Ashley, 2026-12-17).
+            self._im_back()
+            return
+        elif command == 'restart_episode':
+            # "Samantha, start over" (Ashley, 2026-12-17).
+            self._restart_episode()
             return
         elif command == 'next_file':
             self._next_file()
@@ -4459,16 +4618,36 @@ class PlayerFrame(wx.Frame):
         wx.MessageBox(msg, "Free Up Space", wx.OK | wx.ICON_INFORMATION)
 
     def _play_startup_sound(self):
-        """Play startup sound if available and enabled"""
+        """Play the startup song if sounds are on. Returns its
+        length in milliseconds (0 if nothing played).
+
+        Ashley, 2026-12-17: the startup song is the first 30
+        seconds of her Suno song "The Audiovault TV Song",
+        fading out at the end (sounds/startup_song.mp3). It
+        plays on the clip player, not the show player: the old
+        code loaded startup.mp3 into the show player, which
+        would have replaced the episode loaded for her. It is
+        an app sound, not Samantha's voice, so it plays even
+        with Samantha switched off. Ctrl+Shift+S (Toggle
+        Sounds) still turns it off. The greeting waits for it
+        (see __init__), so Samantha never talks over it.
+        """
         if not self._sounds_enabled():
-            return
-        startup_file = Path(__file__).parent / "sounds" / "startup.mp3"
-        if startup_file.exists() and self.player is not None:
+            return 0
+        sounds = Path(__file__).parent / "sounds"
+        for name in ("startup_song.mp3", "startup.mp3"):
+            startup_file = sounds / name
+            if not startup_file.exists():
+                continue
             try:
-                self.player.load(str(startup_file))
-                self.player.play()
+                from audio_player import clip_player
+                clip_player().play_file(str(startup_file))
+                self.logger.log_playback("STARTUP", f"Startup song: {name}")
+                return self._clip_ms(startup_file)
             except Exception as e:
                 print(f"Could not play startup sound: {e}")
+                return 0
+        return 0
 
     def _samantha_busy(self):
         """True while one of Samantha's clips is still playing.
@@ -8571,7 +8750,10 @@ class PlayerFrame(wx.Frame):
             # A raw reference id, not a name — use it directly.
             ref = voice.lower()
         if ref is None:
-            return None, None
+            # A voice that is no longer offered (an old Taylor,
+            # Josh or Edge setting): Ariana Grande is the only
+            # voice now (Ashley, 2026-12-17).
+            ref = _FISH_VOICES["Ariana Grande"]
         return key, ref
 
     def _fish_synthesize(self, key, ref_id, text, out_mp3):
@@ -9725,7 +9907,15 @@ class PlayerFrame(wx.Frame):
 
     # ---- Listening model (Vosk) ----
     def _vosk_model_dir(self):
-        """Folder the Vosk listening model lives in, beside main.py."""
+        """Folder the Vosk listening model lives in, beside main.py.
+        The medium model when it is there (it hears better), else
+        the small one."""
+        better = Path(__file__).parent / _VOSK_BETTER_MODEL_NAME
+        try:
+            if (better / "am").is_dir():
+                return better
+        except Exception:
+            pass
         return Path(__file__).parent / _VOSK_MODEL_NAME
 
     def _vosk_model_present(self):
@@ -11102,6 +11292,12 @@ class PlayerFrame(wx.Frame):
         self._livetv_stop_stream()
 
         name = channel["name"]
+        # Ashley, 2026-12-17: the TV-remote click on a live channel
+        # change too, like local channels. Not when the same live
+        # channel is only being resumed (Space, "I'm back").
+        previous = getattr(self, "_livetv_last_channel", None) or {}
+        if previous.get("id") != channel.get("id"):
+            self._play_sound_effect("remote.mp3")
         # Remember this as the active live channel so Space can resume it.
         self._livetv_last_channel = channel
         msg = f"Tuning in to {name}..."
@@ -11231,28 +11427,87 @@ class PlayerFrame(wx.Frame):
             self.Destroy()
     
     def _play_outro_sound(self):
-        """Play outro sound on exit if enabled"""
-        if not self._sounds_enabled():
+        """Samantha's goodbye, then the outro song, on exit.
+
+        Ashley, 2026-12-17: when she closes the app, Samantha says
+        a super friendly goodbye in her voice (sounds/
+        samantha_goodbye.wav, Ariana Grande), then the first 20
+        seconds of her Suno song "the audio vault bye bye song
+        theme song for audio vault tv" play (sounds/outro.mp3),
+        then the app closes. Both play on the clip player, not the
+        show player: loading them into the show player would
+        replace the episode, and her place in the show must be
+        saved first. So: save her place, stop the show (and Live
+        TV), then play. The goodbye is skipped while Samantha is
+        switched off; the song is skipped while sounds are off
+        (Ctrl+Shift+S). Returns True when something is playing.
+        """
+        sounds = Path(__file__).parent / "sounds"
+        goodbye = sounds / "samantha_goodbye.wav"
+        song = sounds / "outro.mp3"
+        queue = []
+        try:
+            if goodbye.exists() and not self._samantha_is_off():
+                queue.append(goodbye)
+        except Exception:
+            pass
+        if song.exists() and self._sounds_enabled():
+            queue.append(song)
+        if not queue:
             return False
-        outro_file = Path(__file__).parent / "sounds" / "outro.mp3"
-        if outro_file.exists() and self.player is not None:
+        try:
+            self.timer.Stop()
+        except Exception:
+            pass
+        try:
+            self._save_current_channel_state(quiet=True)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "livetv_process", None):
+                self._livetv_stop_stream()
+        except Exception:
+            pass
+        try:
+            if self.player is not None:
+                self.player.stop()
+        except Exception:
+            pass
+        import time as _time
+        # Never hang on close: give up 40 seconds after starting.
+        self._outro_deadline = _time.time() + 40
+        self._outro_queue = queue
+        return self._play_next_outro_clip()
+
+    def _play_next_outro_clip(self):
+        """Play the next clip in the closing queue. True if one
+        started."""
+        queue = getattr(self, "_outro_queue", None) or []
+        while queue:
+            clip = queue.pop(0)
             try:
-                self.player.load(str(outro_file))
-                self.player.play()
+                from audio_player import clip_player
+                clip_player().play_file(str(clip))
                 return True
             except Exception as e:
-                print(f"Could not play outro sound: {e}")
-                return False
+                print(f"Could not play {clip.name} on exit: {e}")
         return False
     
     def _check_outro_finished(self):
-        """Check if outro is still playing, close when done"""
-        if self.player is not None and self.player.is_busy():
-            # Still playing, check again in 100ms
-            wx.CallLater(100, self._check_outro_finished)
-        else:
-            # Outro finished, close now
+        """Wait for each closing clip, then close the app."""
+        import time as _time
+        try:
+            from audio_player import clip_player
+            busy = clip_player().busy()
+        except Exception:
+            busy = False
+        if _time.time() >= getattr(self, "_outro_deadline", 0):
             self.Destroy()
+            return
+        if busy or self._play_next_outro_clip():
+            wx.CallLater(100, self._check_outro_finished)
+            return
+        self.Destroy()
 
 _single_instance_mutex = None
 

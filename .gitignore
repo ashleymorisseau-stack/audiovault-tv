@@ -28,6 +28,7 @@ nvdaControllerClient.dll
 
 # Vosk speech model (large, consider git LFS if needed)
 vosk-model-small-en-us-0.15/
+vosk-model-en-us-0.22-lgraph/
 
 # Channel data / user state
 *.json
@@ -52,3 +53,7 @@ install.bat
 
 # Local-only pull note (written by Pull-AudioVault-Update.bat, never pushed)
 pull_result.txt
+
+# Ashley, 2026-12-17: the app's own sounds (startup song, remote click, outro song) are kept; downloaded shows stay ignored.
+!sounds/*.mp3
+!sounds/*.wav
