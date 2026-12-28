@@ -108,18 +108,40 @@ class AudioPlayer:
         of playback. Runs on its own thread; never on the audio
         callback, and never while holding _lock."""
         generation = self._generation
+        read_errors = 0
         try:
             while not self._producer_stop.is_set():
                 if generation != self._generation:
                     return
                 try:
+                    pos_before = self._sound_file.tell()
                     data = self._sound_file.read(
                         _BLOCK_FRAMES, dtype="float32", always_2d=True)
+                    read_errors = 0
                 except Exception:
-                    # A read error is not end of file: stop
-                    # producing and let the queued audio play
-                    # out, instead of cutting the show off.
-                    break
+                    # A read error is NOT the end of the episode.
+                    # The old code fell through to the end-of-file
+                    # signal here, so one hiccup from the external
+                    # drive made the app jump to the next episode
+                    # in the middle of a show. Retry the same spot
+                    # a few times, then skip one block, and only
+                    # give up (and let the queue play out) after
+                    # many failures in a row.
+                    read_errors += 1
+                    if read_errors > 50:
+                        break
+                    if self._producer_stop.wait(0.1):
+                        break
+                    try:
+                        if read_errors <= 5:
+                            self._sound_file.seek(pos_before)
+                        else:
+                            self._sound_file.seek(min(
+                                len(self._sound_file),
+                                pos_before + _BLOCK_FRAMES))
+                    except Exception:
+                        pass
+                    continue
                 if len(data) == 0:
                     break
                 with self._queue_lock:
