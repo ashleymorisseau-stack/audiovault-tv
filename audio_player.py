@@ -65,6 +65,13 @@ _PREROLL_TIMEOUT_SECONDS = 5.0
 _QUEUE_MAX_SECONDS = 8.0
 
 
+def _drive_missing(filepath):
+    """True when the drive (e.g. D:\\) that holds filepath is not
+    connected at all, as opposed to the file itself being gone."""
+    drive = os.path.splitdrive(str(filepath))[0]
+    return bool(drive) and not os.path.exists(drive + os.sep)
+
+
 class AudioPlayer:
     """Streams one audio file at a time through the default output."""
 
@@ -109,36 +116,58 @@ class AudioPlayer:
         callback, and never while holding _lock."""
         generation = self._generation
         read_errors = 0
+        # Frame the next read starts at. Tracked here rather than
+        # asked from the file, because tell() itself fails once
+        # the drive has dropped off.
+        try:
+            pos_before = self._sound_file.tell()
+        except Exception:
+            pos_before = 0
         try:
             while not self._producer_stop.is_set():
                 if generation != self._generation:
                     return
                 try:
-                    pos_before = self._sound_file.tell()
                     data = self._sound_file.read(
                         _BLOCK_FRAMES, dtype="float32", always_2d=True)
+                    pos_before += len(data)
                     read_errors = 0
                 except Exception:
                     # A read error is NOT the end of the episode.
                     # The old code fell through to the end-of-file
                     # signal here, so one hiccup from the external
                     # drive made the app jump to the next episode
-                    # in the middle of a show. Retry the same spot
-                    # a few times, then skip one block, and only
-                    # give up (and let the queue play out) after
-                    # many failures in a row.
+                    # in the middle of a show.
                     read_errors += 1
+                    # 2026-12-28: the Seagate drive drops off and
+                    # comes back many times an hour. When the file
+                    # is gone, wait (silently) for the drive to
+                    # return, then reopen the file and carry on
+                    # from the same spot. A stop/pause/seek ends
+                    # the wait at once.
+                    if not os.path.exists(str(self.current_file)):
+                        if not self._wait_for_file(generation):
+                            return
+                        if not self._reopen_at(pos_before, generation):
+                            return
+                        read_errors = 0
+                        continue
                     if read_errors > 50:
                         break
                     if self._producer_stop.wait(0.1):
                         break
+                    if read_errors % 3 == 0:
+                        # The drive came back under a new handle:
+                        # the old one keeps failing. Reopen.
+                        if self._reopen_at(pos_before, generation):
+                            continue
                     try:
-                        if read_errors <= 5:
-                            self._sound_file.seek(pos_before)
-                        else:
-                            self._sound_file.seek(min(
-                                len(self._sound_file),
-                                pos_before + _BLOCK_FRAMES))
+                        if read_errors > 5:
+                            # Still failing at this spot: skip one
+                            # small block (a fraction of a second).
+                            pos_before = min(len(self._sound_file),
+                                             pos_before + _BLOCK_FRAMES)
+                        self._sound_file.seek(pos_before)
                     except Exception:
                         pass
                     continue
@@ -176,6 +205,51 @@ class AudioPlayer:
         except Exception:
             pass
 
+    def _wait_for_file(self, generation):
+        """Wait until the current file exists again (the drive
+        reconnected). False if playback was stopped, paused,
+        seeked or switched meanwhile."""
+        self._waiting_for_drive = True
+        try:
+            while True:
+                if self._producer_stop.is_set() or generation != self._generation:
+                    return False
+                if self.current_file and os.path.exists(str(self.current_file)):
+                    # Give Windows a moment to finish mounting.
+                    return not self._producer_stop.wait(2.0)
+                if self._producer_stop.wait(0.5):
+                    return False
+        finally:
+            self._waiting_for_drive = False
+
+    def _reopen_at(self, frame, generation):
+        """Open the current file again and seek to `frame`.
+        True on success. Used after the drive reconnects."""
+        for _ in range(10):
+            if self._producer_stop.is_set() or generation != self._generation:
+                return False
+            try:
+                new = sf.SoundFile(str(self.current_file))
+                new.seek(min(frame, len(new)))
+            except Exception:
+                if self._producer_stop.wait(1.0):
+                    return False
+                continue
+            old = self._sound_file
+            self._sound_file = new
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            return True
+        return False
+
+    def waiting_for_drive(self):
+        """True while playback is paused waiting for the drive
+        holding the current file to reconnect."""
+        return bool(getattr(self, "_waiting_for_drive", False))
+
     def _start_producer(self):
         self._producer_stop.clear()
         self._producer_eof = False
@@ -188,6 +262,7 @@ class AudioPlayer:
         """Stop the producer and drain the queue. Must be called
         before the sound file is closed or re-opened."""
         self._generation += 1
+        self._waiting_for_drive = False
         self._carry = None
         self._producer_stop.set()
         thread = self._producer_thread
@@ -316,6 +391,11 @@ class AudioPlayer:
     def _start_stream(self, start_seconds):
         self._stop_producer()
         self._close_stream()
+        if self.current_file and not os.path.exists(str(self.current_file)):
+            # The drive is not connected right now: wait for it in
+            # the background instead of failing with "System error".
+            self._start_when_drive_returns(start_seconds)
+            return
         self._open_sound_file()
         start_frame = int(max(0.0, start_seconds) * self._samplerate)
         # Never seek past the end: libsndfile refuses it, and the
@@ -345,6 +425,40 @@ class AudioPlayer:
         )
         self._stream.start()
         self.is_playing = True
+
+    def _start_when_drive_returns(self, start_seconds):
+        """Called with _lock held, drive missing. Act as playing
+        (position held at start_seconds, no end signal) and start
+        the real stream once the file is back. stop/pause/seek
+        bump _generation, which cancels the wait."""
+        generation = self._generation
+        self._frames_done = 0
+        self._music_end_seen = False
+        self.start_position = start_seconds
+        self.is_playing = True
+        self._waiting_for_drive = True
+
+        def waiter():
+            try:
+                while generation == self._generation:
+                    if self.current_file and os.path.exists(str(self.current_file)):
+                        time.sleep(2.0)  # let Windows finish mounting
+                        with self._lock:
+                            if generation != self._generation:
+                                return
+                            self._waiting_for_drive = False
+                            try:
+                                self._start_stream(start_seconds)
+                            except Exception:
+                                self.is_playing = False
+                        return
+                    time.sleep(0.5)
+            finally:
+                if generation == self._generation:
+                    self._waiting_for_drive = False
+
+        threading.Thread(target=waiter, daemon=True,
+                         name="audiovault-drive-wait").start()
 
     def music_ended(self):
         """True once the current file really ran out of data.
@@ -378,8 +492,15 @@ class AudioPlayer:
         return int(self._frames_done / float(self._samplerate) * 1000)
 
     def load(self, filepath):
-        """Load an audio file"""
-        if os.path.exists(filepath):
+        """Load an audio file.
+
+        2026-12-28: if the whole drive is missing (the external
+        drive dropped off), still load it: play() then waits for
+        the drive to come back instead of failing. A file that is
+        missing while its drive IS there was really moved or
+        deleted, so that still returns False.
+        """
+        if os.path.exists(filepath) or _drive_missing(filepath):
             with self._lock:
                 self._stop_producer()
                 self._close_stream()

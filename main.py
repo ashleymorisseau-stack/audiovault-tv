@@ -2254,6 +2254,23 @@ class PlayerFrame(wx.Frame):
         """Timer callback for position updates and auto-advance"""
         try:
             if self.player.is_playing:
+                # 2026-12-28: the external drive dropped off. The
+                # player is holding the spot and will carry on by
+                # itself once the drive is back; say so instead of
+                # looking frozen.
+                _wait = getattr(self.player, "waiting_for_drive", None)
+                if callable(_wait) and _wait():
+                    if not getattr(self, "_drive_wait_shown", False):
+                        self._drive_wait_shown = True
+                        self.logger.log_playback(
+                            "DRIVE", "Drive disconnected - waiting for it to come back")
+                        self.status_label.SetLabel(
+                            "Your drive disconnected. Waiting for it to "
+                            "come back, then the show carries on.")
+                elif getattr(self, "_drive_wait_shown", False):
+                    self._drive_wait_shown = False
+                    self.logger.log_playback("DRIVE", "Drive back - show resumed")
+                    self.status_label.SetLabel("Drive is back. Show resumed.")
                 pos = self.player.get_position()
                 if pos >= 0:  # Valid position
                     minutes = int(pos // 60)
