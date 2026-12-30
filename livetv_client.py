@@ -316,10 +316,55 @@ PREROLL_SECONDS = 5        # how much audio must be buffered BEFORE the
                            # played as silence / stutter even though the
                            # 20s buffer existed. It was a cap, not a
                            # pre-roll: nothing ever waited for it to fill.
-PREROLL_TIMEOUT_SECONDS = 10  # longest to wait for the pre-roll, then
+PREROLL_TIMEOUT_SECONDS = 20  # longest to wait for the pre-roll, then
                               # start anyway with whatever is queued
-DEAD_NETWORK_SECONDS = 15    # no data at all for this long -> restart download
+DEAD_NETWORK_SECONDS = 30    # no data at all for this long -> restart download.
+                             # Was 15: a slow-starting stream (first audio
+                             # took ~10s on 2026-12-30) was killed and
+                             # restarted, which only made the wait longer.
 QUEUE_MAX_CHUNKS = BUFFER_TARGET_SECONDS * 2       # hard cap (7.7 MB max)
+SLOW_START_SECONDS = 12      # audio still not started after this long -> slow
+SLOW_SILENCE_SECONDS = 8     # this much silence in total -> slow
+
+
+def _lowest_bandwidth_url(url):
+    """Return the smallest-bandwidth variant of an HLS master playlist.
+
+    Live TV only plays the audio, but ffmpeg downloads whichever video
+    variant it picks, and it picks the biggest (720p, ~4.5 Mbit/s for PBS
+    Kids). On 2026-12-30 that download ran at 0.33x real time, so the
+    buffer could never fill. Every variant carries the same audio, so the
+    smallest one (~0.7 Mbit/s) gives the same sound for about 6x less
+    data. Any problem (not a master playlist, network error) returns the
+    original URL unchanged.
+    """
+    try:
+        if ".m3u8" not in url.lower():
+            return url
+        from urllib.request import Request, urlopen
+        from urllib.parse import urljoin
+        req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urlopen(req, timeout=8) as resp:
+            text = resp.read(200000).decode("utf-8", "replace")
+        best_bw, best_uri = None, None
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if not line.startswith("#EXT-X-STREAM-INF"):
+                continue
+            m = re.search(r"(?<![A-Z-])BANDWIDTH=(\d+)", line)
+            if not m or i + 1 >= len(lines):
+                continue
+            uri = lines[i + 1].strip()
+            if not uri or uri.startswith("#"):
+                continue
+            bw = int(m.group(1))
+            if best_bw is None or bw < best_bw:
+                best_bw, best_uri = bw, uri
+        if best_uri:
+            return urljoin(url, best_uri)
+    except Exception:
+        pass
+    return url
 
 
 def _creation_flags():
@@ -361,8 +406,12 @@ class LiveStreamPlayer:
     hiccup only costs silence; the buffer refills as data trickles in.
     """
 
-    def __init__(self, stream_url):
+    def __init__(self, stream_url, on_slow=None):
         self.url = stream_url
+        # Called once (from the monitor thread) when the connection is
+        # too slow for this stream. Lets the app say so in plain words.
+        self._on_slow = on_slow
+        self._slow_notified = False
         self._running = False
         self._proc = None            # ffmpeg download/decode subprocess
         self._legacy_proc = None     # ffplay fallback, if sounddevice fails
@@ -551,6 +600,10 @@ class LiveStreamPlayer:
             raise FileNotFoundError(
                 "ffmpeg.exe not found in tools/ folder. Place it next to "
                 "ffplay.exe.")
+        # Audio-only playback: download the smallest quality variant.
+        play_url = _lowest_bandwidth_url(self.url)
+        if play_url != self.url:
+            self._log_line(f"using lowest-bandwidth variant: {play_url}")
         cmd = [
             str(FFMPEG),
             "-hide_banner",
@@ -559,7 +612,7 @@ class LiveStreamPlayer:
             "-reconnect", "1",
             "-reconnect_streamed", "1",
             "-reconnect_delay_max", "2",
-            "-i", self.url,
+            "-i", play_url,
             # Audio only: decode the audio track and write raw 16-bit PCM
             # to stdout; the reader thread buffers it.
             "-vn", "-sn", "-dn",
@@ -654,6 +707,7 @@ class LiveStreamPlayer:
             time.sleep(1.0)
             if not self._running or self._feed_disabled:
                 break
+            self._check_slow_connection()
             if self._proc is None:
                 continue
             idle = time.time() - self._last_data_at
@@ -670,6 +724,31 @@ class LiveStreamPlayer:
                 self._kill_ffmpeg()  # reader sees EOF and respawns
 
     # ---------------- helpers ----------------
+
+    def _check_slow_connection(self):
+        """Tell the app once if the network cannot keep up with this
+        stream: audio has not started after SLOW_START_SECONDS, or
+        SLOW_SILENCE_SECONDS of silence have piled up, or the download
+        had to be restarted twice. 2026-12-30: a 0.6 Mbit/s phone
+        hotspot made every channel buffer and nothing said why."""
+        if self._slow_notified or self._on_slow is None:
+            return
+        elapsed = time.time() - self._t0
+        silence = self._underrun_seconds
+        if self._underrun_start is not None:
+            silence += time.monotonic() - self._underrun_start
+        not_started = self._sd_stream is None and elapsed >= SLOW_START_SECONDS
+        if not (not_started or silence >= SLOW_SILENCE_SECONDS
+                or self._restart_count >= 2):
+            return
+        self._slow_notified = True
+        self._log_line("slow connection: telling the user "
+                       f"(start wait {elapsed:.0f}s, silence {silence:.0f}s, "
+                       f"restarts {self._restart_count})")
+        try:
+            self._on_slow()
+        except Exception:
+            pass
 
     def _start_thread(self, target, name):
         t = threading.Thread(target=target, daemon=True, name=name)
@@ -711,14 +790,15 @@ class LiveStreamPlayer:
                 self._log_f = None
 
 
-def start_stream(stream_url):
+def start_stream(stream_url, on_slow=None):
     """Start playing a stream's audio. Returns the LiveStreamPlayer handle.
 
     Audio flows ffmpeg -> ~20s python buffer -> sounddevice, so network
     hiccups stop being audible (see LiveStreamPlayer). Diagnostics are
-    written to livetv_stream.log, fresh for each stream.
+    written to livetv_stream.log, fresh for each stream. on_slow, if
+    given, is called once when the connection is too slow for the stream.
     """
-    return LiveStreamPlayer(stream_url).start()
+    return LiveStreamPlayer(stream_url, on_slow=on_slow).start()
 
 
 def stop_stream(handle):

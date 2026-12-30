@@ -11322,7 +11322,9 @@ class PlayerFrame(wx.Frame):
         self._answer_in_samantha_voice(msg)
         self.logger.log_playback("LIVETV", f"Play: {name} ({channel['id']}) {channel['url']}")
         try:
-            self.livetv_process = livetv.start_stream(channel["url"])
+            self.livetv_process = livetv.start_stream(
+                channel["url"],
+                on_slow=lambda n=name: wx.CallAfter(self._livetv_slow_notice, n))
             self._update_title()
             self.SetTitle(f"AudioVault TV - LIVE: {name}")
             self.status_label.SetLabel(f"Live: {name} (Space to pause, Ctrl+Shift+X to stop)")
@@ -11330,6 +11332,16 @@ class PlayerFrame(wx.Frame):
             self._livetv_error(str(e))
         except Exception as e:
             self._livetv_error(f"Could not start stream: {e}")
+
+    def _livetv_slow_notice(self, name):
+        """Plain-words message when the internet is too slow for a live
+        channel. Only if that channel is still the one playing."""
+        current = getattr(self, "_livetv_last_channel", None) or {}
+        if not getattr(self, "livetv_process", None) or current.get("name") != name:
+            return
+        self._tell_ashley(f"Your internet is too slow for {name} right now, "
+                          "so it may stop and start. Try another channel, "
+                          "or a faster connection.")
 
     def _on_livetv_stop(self, event=None):
         # Explicit stop (menu / Ctrl+Shift+X) fully exits live mode, so Space
